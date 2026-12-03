@@ -64,7 +64,7 @@
 
     "@effect/sql-pg": ["@effect/sql-pg@4.1.5", "", { "peerDependencies": { "effect": "^4.1.5" } }, "sha512-Fs/5EmXykN4vKzWES54aRSLts0jBiQn65Y2jnGq//IX8Qj2McB7+WGYwaGNwxXUq4mXvagGWZPNMO0GefwDpQw=="],
 
-    "@effect/sql-pglite": ["@effect/sql-pglite@4.1.5", "", { "dependencies": { "@electric-sql/pglite": "^0.5.16" }, "peerDependencies": { "effect": "^4.1.5" } }, "sha512-E2kEB9PI9DRs+1nSLPxFsj2w43fGnl8gEgJJNqHqEk/3d0Z7D8JiAYQROZRPd8SB5a9Gt4VsRDdE259syvwUmg=="],
+    "@effect/sql-pglite": ["@effect/sql-pglite@4.1.7", "", { "dependencies": { "@electric-sql/pglite": "^0.5.17" }, "peerDependencies": { "effect": "^4.1.7" } }, "sha512-k68BCOvk3hIlxBELo/ecnWYmZsaaUqRapL/XR26jOjiDO7hcYe51hNALerr7XYPl6JR634J+4Pw80xShrLbPRg=="],
 
     "@effect/sql-sqlite-bun": ["@effect/sql-sqlite-bun@4.1.5", "", { "peerDependencies": { "effect": "^4.1.5" } }, "sha512-HkO/wJTOFuZjGYLA1kJWod21C5JkCKdCPJ/IZ+Hey6xYx2cob0A01fFxenazXfQca4xnCqNnfbO3joNowIJByw=="],
 
