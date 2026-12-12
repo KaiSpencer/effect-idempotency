@@ -58,8 +58,9 @@ A retry with the same key and the same request now gets the first response
 back, with `Idempotent-Replayed: true`.
 
 On the client, `IdempotencyClient.run` makes one key for the operation and
-sends it again on every retry. It retries a `409` and a lost answer with
-backoff, and only on an endpoint the middleware protects:
+sends it again on every retry. It retries `IdempotencyKeyInProgress` (`409`)
+and a lost answer with backoff, and only on an endpoint the middleware
+protects:
 
 ```ts
 const pay = Effect.gen(function* () {

@@ -74,10 +74,11 @@ hold:
   failed with an `HttpClientError` whose reason is a `TransportError`: the
   connection failed or timed out, and the server may have run the request
   without the answer arriving. `HttpClient.timeout` fails this way.
-- **The endpoint is protected.** The request went through the client half of
-  an idempotency middleware, which `IdempotencyClient.layer` provides. A
-  call to an endpoint without the middleware is not retried, because its
-  server would run it again.
+- **The endpoint is protected.** The failure is that of a request that went
+  through the client half of an idempotency middleware, which
+  `IdempotencyClient.layer` provides. A call to an endpoint without the
+  middleware is not retried, because its server would run it again, and
+  neither is a call made after a protected one in the same `run`.
 - **The request carried the operation's key.** A call that sends a key of its
   own is not retried.
 - **The body is the same bytes each time.** An empty body or bytes, which is

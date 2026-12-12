@@ -21,33 +21,44 @@
  *
  * @module
  */
-import type { Layer } from "effect";
 import {
   Context,
   Effect,
+  type Layer,
   Option,
-  Predicate,
   Ref,
   Schedule,
   Schema,
 } from "effect";
 import { SecureRandom } from "effect/crypto";
-import { HttpClientError, HttpClientRequest } from "effect/http";
+import { type HttpClientError, HttpClientRequest } from "effect/http";
 import { HttpApiMiddleware } from "effect/http-api";
 import type { Errors } from "./Idempotency.ts";
+import { IdempotencyKeyInProgress } from "./IdempotencyError.ts";
 import * as IdempotencyKey from "./IdempotencyKey.ts";
 
 /**
- * The operation a call belongs to, for the client middleware to read. `sent`
- * is the request the middleware let through in the current attempt: `run`
- * clears it before each attempt, so after a failure it says what that attempt
- * sent, if it reached a protected endpoint at all.
+ * How the last protected request of an attempt failed, as the client half of
+ * the middleware saw it: the request it sent, and either the `TransportError`
+ * itself or `"in-progress"` for a `409` answer.
+ */
+interface Failure {
+  readonly request: HttpClientRequest.HttpClientRequest;
+  readonly failure: HttpClientError.HttpClientError | "in-progress";
+}
+
+/**
+ * The operation a call belongs to, for the client middleware to read.
+ * `failed` is set by the middleware when a protected request fails in a way a
+ * retry may fix, and cleared when the next protected request starts. `run`
+ * clears it before each attempt, and retries only the very failure it holds,
+ * so a failure of any other request is never taken for it.
  */
 class Operation extends Context.Service<
   Operation,
   {
     readonly key: IdempotencyKey.IdempotencyKey;
-    readonly sent: Ref.Ref<Option.Option<HttpClientRequest.HttpClientRequest>>;
+    readonly failed: Ref.Ref<Option.Option<Failure>>;
   }
 >()("effect-idempotency/IdempotencyClient/Operation") {}
 
@@ -102,24 +113,27 @@ export interface Options {
 /**
  * Whether an attempt that failed with `error` can be sent again with its key.
  *
- * Only a request that went through an idempotency middleware's client half,
- * with the operation's key, and with a body that can be sent again, is
- * retried, and only after one of two failures: the server answered
- * `IdempotencyKeyInProgress`, or the connection failed before an answer came.
+ * Only a failure the middleware's client half saw on a protected request is
+ * retried: the server answered `IdempotencyKeyInProgress`, or that very
+ * request failed with a `TransportError`. The request must also have carried
+ * the operation's key, with a body that is the same bytes when sent again.
  * Every other error is the server's answer, which a retry would only repeat,
- * or a failure that sending again would not fix.
+ * a failure that sending again would not fix, or the failure of a request the
+ * server does not protect.
  */
 const isRetriable = (
   error: unknown,
   key: IdempotencyKey.IdempotencyKey,
-  sent: Option.Option<HttpClientRequest.HttpClientRequest>,
+  failed: Option.Option<Failure>,
 ): boolean =>
-  (Predicate.isTagged(error, "IdempotencyKeyInProgress") ||
-    (HttpClientError.isHttpClientError(error) &&
-      error.reason._tag === "TransportError")) &&
   Option.exists(
-    sent,
-    (request) => isReplayable(request) && sentKey(request) === key,
+    failed,
+    ({ request, failure }) =>
+      (failure === "in-progress"
+        ? error instanceof IdempotencyKeyInProgress
+        : error === failure) &&
+      isReplayable(request) &&
+      sentKey(request) === key,
   );
 
 const sentKey = (
@@ -176,19 +190,19 @@ export const run: <A, E, R>(
   options?: Options,
 ) {
   const key = options?.key ?? (yield* makeKey);
-  const sent = yield* Ref.make(
-    Option.none<HttpClientRequest.HttpClientRequest>(),
+  const failed = yield* Ref.make(Option.none<Failure>());
+  const attempt = Effect.andThen(Ref.set(failed, Option.none()), () =>
+    call(key),
   );
-  const attempt = Effect.andThen(Ref.set(sent, Option.none()), () => call(key));
   return yield* attempt.pipe(
     Effect.retry({
       schedule: options?.schedule ?? defaultSchedule,
       while: (error) =>
-        Effect.map(Ref.get(sent), (request) =>
-          isRetriable(error, key, request),
+        Effect.map(Ref.get(failed), (failure) =>
+          isRetriable(error, key, failure),
         ),
     }),
-    Effect.provideService(Operation, { key, sent }),
+    Effect.provideService(Operation, { key, failed }),
   );
 });
 
@@ -196,12 +210,15 @@ export const run: <A, E, R>(
  * Provides the client half of an idempotency middleware declared with
  * `Idempotency.Service`. Provide it where the typed client is made.
  *
- * Inside {@link run}, it records the request each attempt sends, which is how
- * `run` knows the call reached a protected endpoint with its key and a body
- * it can send again. An endpoint that does not declare the
+ * Inside {@link run}, it records how a protected request failed, with the
+ * request it sent, which is how `run` knows a failure came from a protected
+ * endpoint, with its key and a body it can send again. An endpoint that does not declare the
  * `Idempotency-Key` header gets the operation's key from it. Outside `run`,
  * it lets the request through as it is: it never makes a key, because a key
  * made per request is a new key on every retry.
+ *
+ * Pass it only a middleware declared with `Idempotency.Service`: given any
+ * other, `run` would take the endpoints it is on for protected ones.
  */
 export const layer = <Id extends HttpApiMiddleware.AnyId, Requires>(
   service: Context.Key<
@@ -212,7 +229,7 @@ export const layer = <Id extends HttpApiMiddleware.AnyId, Requires>(
   HttpApiMiddleware.layerClient(service, ({ request, next }) =>
     Effect.flatMap(Effect.serviceOption(Operation), (operation) => {
       if (Option.isNone(operation)) return next(request);
-      const { key, sent } = operation.value;
+      const { key, failed } = operation.value;
       const keyed =
         request.headers[IdempotencyKey.headerName] === undefined
           ? HttpClientRequest.setHeader(
@@ -221,6 +238,16 @@ export const layer = <Id extends HttpApiMiddleware.AnyId, Requires>(
               encodeHeader(key),
             )
           : request;
-      return Effect.andThen(Ref.set(sent, Option.some(keyed)), next(keyed));
+      const record = (failure: Failure["failure"]) =>
+        Ref.set(failed, Option.some({ request: keyed, failure }));
+      return Ref.set(failed, Option.none()).pipe(
+        Effect.andThen(next(keyed)),
+        Effect.tap((response) =>
+          response.status === 409 ? record("in-progress") : Effect.void,
+        ),
+        Effect.tapError((error) =>
+          error.reason._tag === "TransportError" ? record(error) : Effect.void,
+        ),
+      );
     }),
   );

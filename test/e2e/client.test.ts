@@ -20,16 +20,20 @@ import { charges } from "./scenarios.ts";
 const server = serve(IdempotencyStore.layerMemory);
 
 /**
- * Sends each request, and loses the answer to the first `lost` of them: the
- * server has run the request, and the client sees a `TransportError`.
- * `sent` counts every request that went out.
+ * Sends each request, and loses the answer to the first `lost` of them, or to
+ * those `lost` picks by their number from 1: the server has run the request,
+ * and the client sees a `TransportError`. `sent` counts every request that
+ * went out, and `paths` lists them.
  */
-const losingAnswers = (lost: number) => {
-  const counter = { sent: 0 };
+const losingAnswers = (lost: number | ((sent: number) => boolean)) => {
+  const loses =
+    typeof lost === "number" ? (sent: number) => sent <= lost : lost;
+  const counter = { sent: 0, paths: [] as Array<string> };
   const transform = (client: HttpClient.HttpClient): HttpClient.HttpClient =>
     HttpClient.transform(client, (effect, request) =>
-      Effect.flatMap(effect, (response) =>
-        ++counter.sent > lost
+      Effect.flatMap(effect, (response) => {
+        counter.paths.push(new URL(request.url).pathname);
+        return !loses(++counter.sent)
           ? Effect.succeed(response)
           : Effect.fail(
               new HttpClientError.HttpClientError({
@@ -38,14 +42,14 @@ const losingAnswers = (lost: number) => {
                   description: "The connection closed before the answer",
                 }),
               }),
-            ),
-      ),
+            );
+      }),
     );
   return { counter, transform };
 };
 
-/** A typed client whose first `lost` answers are lost. */
-const losingClient = (lost: number) =>
+/** A typed client that loses answers as {@link losingAnswers} does. */
+const losingClient = (lost: Parameters<typeof losingAnswers>[0]) =>
   Effect.gen(function* () {
     const { counter, transform } = losingAnswers(lost);
     const api = yield* HttpApiClient.make(Payments.Api, {
@@ -123,6 +127,43 @@ describe("IdempotencyClient over a connection that loses answers", () => {
       );
       expect(error._tag).toBe("HttpClientError");
       expect(counter.sent).toBe(1);
+      expect(yield* charges).toBe(1);
+    }).pipe(Effect.provide(server)),
+  );
+
+  it.live("charges once for bytes when the first answer is lost", () =>
+    Effect.gen(function* () {
+      const { api, counter } = yield* losingClient(1);
+      // Encoded once, outside the call, so every attempt sends these bytes.
+      const body = new TextEncoder().encode("receipt");
+      const payment = yield* IdempotencyClient.run((key) =>
+        api.payments.bytes({
+          payload: body,
+          headers: { "x-user": "alice", "idempotency-key": key },
+        }),
+      );
+      expect(payment).toEqual({ id: "pay_1", amount: body.length });
+      expect(counter.sent).toBe(2);
+      expect(yield* charges).toBe(1);
+    }).pipe(Effect.provide(server)),
+  );
+
+  it.live("does not retry an unprotected call made after a protected one", () =>
+    Effect.gen(function* () {
+      // The payment is answered; the answer to the count after it is lost.
+      const { api, counter } = yield* losingClient((sent) => sent === 2);
+      const error = yield* Effect.flip(
+        IdempotencyClient.run((key) =>
+          api.payments
+            .create({
+              payload: { amount: 5 },
+              headers: { "x-user": "alice", "idempotency-key": key },
+            })
+            .pipe(Effect.andThen(api.control.charges())),
+        ),
+      );
+      expect(error._tag).toBe("HttpClientError");
+      expect(counter.paths).toEqual(["/payments", "/control/charges"]);
       expect(yield* charges).toBe(1);
     }).pipe(Effect.provide(server)),
   );

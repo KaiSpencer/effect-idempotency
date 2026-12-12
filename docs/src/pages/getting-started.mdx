@@ -96,7 +96,8 @@ protects, so only those are retried.
 ```
 
 `run` retries a call that was answered
-[`409`](/errors#idempotency-key-in-progress), or whose connection failed
+[`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress), `409`, or
+whose connection failed
 before the answer came back, with a short backoff. Every other error comes
 back as the endpoint declares it. A new `run` is a new operation, with a new
 key. [Retrying from a client](/client) has the rules and the options.
