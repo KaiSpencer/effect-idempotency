@@ -52,3 +52,21 @@ export class IdempotencyKeyInProgress extends HttpApiError.Problem<IdempotencyKe
     title: "A request with this Idempotency-Key is still in progress.",
   },
 ) {}
+
+/**
+ * `410`: the first request with this key succeeded, but its response was not
+ * stored, so it cannot be sent again. The handler does not run again either.
+ *
+ * Answered only by a middleware whose `unstorableResponse` option is
+ * `"retain"`, for the `retention` of the key, to a retry of a request whose
+ * response was over `maxStoredBytes`, or whose body was a file or form data.
+ */
+export class IdempotencyKeyResponseUnavailable extends HttpApiError.Problem<IdempotencyKeyResponseUnavailable>()(
+  "IdempotencyKeyResponseUnavailable",
+  {
+    type: "https://github.com/KaiSpencer/effect-idempotency#idempotency-key-response-unavailable",
+    status: 410,
+    title:
+      "The request with this Idempotency-Key succeeded, but its response was not stored.",
+  },
+) {}

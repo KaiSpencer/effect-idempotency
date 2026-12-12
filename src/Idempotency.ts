@@ -38,6 +38,7 @@ import {
   HttpEffect,
   type HttpRouter,
   HttpServerRequest,
+  HttpServerRespondable,
   HttpServerResponse,
 } from "effect/http";
 import { HttpApiMiddleware } from "effect/http-api";
@@ -46,14 +47,17 @@ import {
   IdempotencyKeyInvalid,
   IdempotencyKeyMismatch,
   IdempotencyKeyMissing,
+  IdempotencyKeyResponseUnavailable,
 } from "./IdempotencyError.ts";
 import * as IdempotencyKey from "./IdempotencyKey.ts";
+import type * as IdempotencyMetrics from "./IdempotencyMetrics.ts";
 import { IdempotencyStore } from "./IdempotencyStore.ts";
 import * as BufferedRequest from "./internal/bufferedRequest.ts";
 import * as EndpointOptions from "./internal/endpointOptions.ts";
 import * as Fingerprint from "./internal/fingerprint.ts";
 import * as StoredResponse from "./internal/storedResponse.ts";
 import * as StreamedResponse from "./internal/streamedResponse.ts";
+import * as Telemetry from "./internal/telemetry.ts";
 
 /** The errors every idempotency middleware declares. */
 export const errors = [
@@ -61,6 +65,7 @@ export const errors = [
   IdempotencyKeyInvalid,
   IdempotencyKeyMismatch,
   IdempotencyKeyInProgress,
+  IdempotencyKeyResponseUnavailable,
 ] as const;
 
 /** The type of {@link errors}. */
@@ -78,6 +83,16 @@ const isChanged = (
   response !== returned &&
   response.status === returned.status &&
   response.body === returned.body;
+
+/** The response outcome of a stream the middleware did not keep. */
+const discarded: Record<
+  StreamedResponse.DiscardReason,
+  IdempotencyMetrics.ResponseOutcome
+> = {
+  failed: "stream_failed",
+  overLimit: "over_limit",
+  abandoned: "stream_abandoned",
+};
 
 /** The header a replayed response carries, with the value `true`. */
 export const replayedHeader = "idempotent-replayed";
@@ -230,6 +245,16 @@ export class StoreStatus extends Context.Service<
   (status: number) => boolean
 >()("effect-idempotency/StoreStatus") {}
 
+/**
+ * An endpoint annotation: what happens to the key of a request that
+ * succeeded with a response that is not stored, in place of the
+ * `unstorableResponse` of {@link layer}. See {@link Options}.
+ */
+export class UnstorableResponse extends Context.Service<
+  UnstorableResponse,
+  "release" | "retain"
+>()("effect-idempotency/UnstorableResponse") {}
+
 /** The settings one set of annotations gives. */
 const fromAnnotations = (
   annotations: Context.Context<never>,
@@ -241,6 +266,7 @@ const fromAnnotations = (
   lockExpiry: Context.getOrUndefined(annotations, LockExpiry),
   maxStoredBytes: Context.getOrUndefined(annotations, MaxStoredBytes),
   storeStatus: Context.getOrUndefined(annotations, StoreStatus),
+  unstorableResponse: Context.getOrUndefined(annotations, UnstorableResponse),
 });
 
 /**
@@ -294,7 +320,7 @@ export interface Options<Requires> {
   readonly lockExpiry?: Duration.Input | undefined;
   /**
    * The largest response body that is stored. A larger response is sent but
-   * not stored, and its key is released, so a retry runs the handler again.
+   * not stored, and what happens to its key is up to `unstorableResponse`.
    * It bounds what one key takes in the store, and the memory a streamed
    * response takes while it is read. Defaults to 1 MiB.
    */
@@ -320,6 +346,26 @@ export interface Options<Requires> {
    * {@link StoreStatus}.
    */
   readonly storeStatus?: ((status: number) => boolean) | undefined;
+  /**
+   * What happens to the key of a request that succeeded with a response that
+   * is not stored: one over `maxStoredBytes`, or whose body is a file or form
+   * data.
+   *
+   * - `"release"`, the default: the key is released, so a retry runs the
+   *   handler again.
+   * - `"retain"`: the key is kept for `retention` as completed, without the
+   *   response. A retry fails with `IdempotencyKeyResponseUnavailable`, and
+   *   the handler does not run again. A streamed response is read to the end
+   *   first, as one within the limit is, and the key is kept only if the
+   *   stream ends: one that fails, or is given up, is released. A stream
+   *   whose client has gone is then read on past the limit, until it ends or
+   *   `lockExpiry` passes, holding what the handler opened for it.
+   *
+   * A file or form data body is sent after the middleware returns, so a
+   * failure while it is sent is not seen: its key is kept as soon as the
+   * handler returns it.
+   */
+  readonly unstorableResponse?: "release" | "retain" | undefined;
 }
 
 /**
@@ -352,11 +398,17 @@ export interface Options<Requires> {
  * it has ended; until then a retry fails with `IdempotencyKeyInProgress`. If
  * the client goes, the stream is still read to the end. If it fails, the key
  * is released. A response whose body is a file or form data is sent but not
- * stored, and neither is one over `maxStoredBytes`; their keys are released.
+ * stored, and neither is one over `maxStoredBytes`. Their keys are released,
+ * unless `unstorableResponse` is `"retain"`: then a retry fails with
+ * `IdempotencyKeyResponseUnavailable` for the `retention`, after the checks
+ * above, so a different request still fails with `IdempotencyKeyMismatch`.
  *
  * If the store fails to claim the key, the request dies and the handler does
  * not run. If it fails to store a response, the response is still sent and
  * the key stays claimed until `lockExpiry`.
+ *
+ * Each request is counted in the metrics of `IdempotencyMetrics`, and each
+ * store call is timed there and traced in a span of its own.
  *
  * An endpoint or a group can change these settings with annotations: see
  * {@link Options}. The layer dies when an option cannot be used, such as a
@@ -373,7 +425,7 @@ export const layer = <Id, Requires>(
   Layer.effect(
     service,
     Effect.gen(function* () {
-      const store = yield* IdempotencyStore;
+      const store = Telemetry.instrumentStore(yield* IdempotencyStore);
       const digest = yield* Digest.Digest;
       const defaults: EndpointOptions.Inputs = options;
       const checked = EndpointOptions.resolve([defaults]);
@@ -385,6 +437,15 @@ export const layer = <Id, Requires>(
       // The fibers that read streamed responses. They outlive the request
       // that started them, and are interrupted when the layer is released.
       const streams = yield* FiberSet.make();
+      // What is stored in place of a response that is not, made once: the
+      // problem a retry is answered with, which is all a reader that does not
+      // know `notStored` finds. It is made whatever the layer's own
+      // `unstorableResponse`, since an endpoint can set its own.
+      const unavailableResponse = StoredResponse.fromResponse(
+        yield* HttpServerRespondable.toResponse(
+          new IdempotencyKeyResponseUnavailable(),
+        ),
+      );
 
       // `HttpApiBuilder` applies a middleware once per endpoint, when it
       // builds the routes, so the settings are decided once per endpoint and
@@ -404,17 +465,29 @@ export const layer = <Id, Requires>(
         }
         const settings = resolved.success;
         const { retention, lockExpiry, maxStoredBytes } = settings;
+        const lockExpiryMillis = Duration.toMillis(lockExpiry);
+        const unavailable =
+          settings.unstorableResponse === "retain"
+            ? unavailableResponse
+            : undefined;
         return Effect.gen(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
           const header = request.headers[IdempotencyKey.headerName];
           if (header === undefined) {
-            if (settings.requireKey) return yield* new IdempotencyKeyMissing();
+            if (settings.requireKey) {
+              yield* Telemetry.request("missing_key");
+              return yield* new IdempotencyKeyMissing();
+            }
             // An optional key that was not sent: the request runs as if the
             // middleware were not there.
+            yield* Telemetry.request("skipped");
             return yield* httpEffect;
           }
           const key = IdempotencyKey.parse(header);
-          if (key === undefined) return yield* new IdempotencyKeyInvalid();
+          if (key === undefined) {
+            yield* Telemetry.request("invalid_key");
+            return yield* new IdempotencyKeyInvalid();
+          }
 
           const scope = yield* options.scope;
           // A body over `HttpIncomingMessage.MaxBodySize` fails to read, and
@@ -446,21 +519,52 @@ export const layer = <Id, Requires>(
           // part way, and its retry would run the side effect a second time.
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const result = yield* Effect.orDie(
-                store.claim({ scope, key, fingerprint, lockExpiry }),
-              );
+              const result = yield* store
+                .claim({ scope, key, fingerprint, lockExpiry })
+                .pipe(
+                  Effect.tapCause(() => Telemetry.request("store_error")),
+                  Effect.orDie,
+                );
               if (result._tag !== "Claimed") {
-                if (result.fingerprint !== fingerprint)
+                if (result.fingerprint !== fingerprint) {
+                  yield* Telemetry.request("mismatch");
                   return yield* new IdempotencyKeyMismatch();
-                if (result._tag === "InProgress")
+                }
+                if (result._tag === "InProgress") {
+                  yield* Telemetry.request("in_progress");
                   return yield* new IdempotencyKeyInProgress();
+                }
+                // Answered whatever this middleware's own option, so a key
+                // kept under `"retain"` stays kept for its retention.
+                if (result.response.notStored !== undefined) {
+                  yield* Telemetry.request("unavailable");
+                  return yield* new IdempotencyKeyResponseUnavailable();
+                }
+                yield* Telemetry.request("replayed");
                 return HttpServerResponse.setHeader(
                   StoredResponse.toResponse(result.response),
                   replayedHeader,
                   "true",
                 );
               }
+              yield* Telemetry.request("claimed");
               const claimedAt = yield* Clock.currentTimeMillis;
+
+              // Counts what became of the response, once: a response that is
+              // stored again when it changes is not counted again.
+              let settled = false;
+              let streaming = false;
+              const settle = (outcome: IdempotencyMetrics.ResponseOutcome) =>
+                Effect.suspend(() => {
+                  if (settled) return Effect.void;
+                  settled = true;
+                  return Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                    Telemetry.response(outcome, {
+                      lockExpired: now - claimedAt >= lockExpiryMillis,
+                      annotate: !streaming,
+                    }),
+                  );
+                });
 
               const release = Effect.catchCause(
                 store.release(result.claim),
@@ -541,15 +645,17 @@ export const layer = <Id, Requires>(
               );
               if (Exit.isFailure(exit)) {
                 yield* release;
+                yield* settle("handler_failed");
                 return yield* Effect.failCause(exit.cause);
               }
               const returned = exit.value;
-              // An error response is not stored either, unless `storeStatus`
-              // says so. `HttpApi` answers some request errors, such as an
-              // unsupported content type, with a response and not with a
-              // failure. With a retention of zero or less nothing is stored.
-              // A predicate that throws stores nothing: the handler has run,
-              // so its response is still sent and its key released.
+              // A status the endpoint's `storeStatus` does not store is not a
+              // result to keep, and its key is always released, whatever
+              // `unstorableResponse` says. By default that is 400 and above:
+              // `HttpApi` answers some request errors, such as an unsupported
+              // content type, with a response and not with a failure. A
+              // predicate that throws stores nothing: the handler has run, so
+              // its response is still sent and its key released.
               const storeStatus = yield* Effect.catch(
                 Effect.try({
                   try: () => settings.storeStatus(returned.status),
@@ -564,26 +670,74 @@ export const layer = <Id, Requires>(
                     false,
                   ),
               );
-              const storable: StoredResponse.Storable =
-                !storeStatus || !Duration.isPositive(retention)
-                  ? { _tag: "None" }
-                  : StoredResponse.storable(returned);
+              const kind = StoredResponse.storable(returned);
               // An error response without a body cannot be told from one
               // that Effect sends in its place when the request fails after
               // the handler, which shares the same empty body, so it is not
               // stored. See the pre-response handler above.
-              const kind: StoredResponse.Storable =
+              const emptyError =
                 returned.status >= 400 &&
-                storable._tag === "Bytes" &&
-                storable.body === undefined
-                  ? { _tag: "None" }
-                  : storable;
-              if (
-                kind._tag === "None" ||
-                (kind._tag === "Bytes" &&
-                  (kind.body?.length ?? 0) > maxStoredBytes)
-              ) {
+                kind._tag === "Bytes" &&
+                kind.body === undefined;
+              if (!storeStatus || emptyError) {
                 yield* release;
+                yield* settle(
+                  returned.status >= 400 ? "error_status" : "not_stored",
+                );
+                return returned;
+              }
+              // With a retention of zero or less nothing is kept.
+              if (!Duration.isPositive(retention)) {
+                yield* release;
+                yield* settle("not_stored");
+                return returned;
+              }
+
+              // A success whose response is not stored: its key is released,
+              // or kept with a record that it completed, without the response.
+              const unstored = (reason: "TooLarge" | "Unsupported") =>
+                unavailable === undefined
+                  ? Effect.andThen(
+                      release,
+                      settle(
+                        reason === "TooLarge" ? "over_limit" : "unstorable",
+                      ),
+                    )
+                  : Effect.matchCauseEffect(
+                      store.complete(
+                        result.claim,
+                        {
+                          ...unavailable,
+                          notStored: { status: returned.status, reason },
+                        },
+                        retention,
+                      ),
+                      {
+                        onSuccess: () =>
+                          settle(
+                            reason === "TooLarge"
+                              ? "over_limit_retained"
+                              : "unstorable_retained",
+                          ),
+                        onFailure: (cause) =>
+                          Effect.andThen(
+                            Effect.logError(
+                              "effect-idempotency: could not store that the request completed",
+                              cause,
+                            ),
+                            settle("store_error"),
+                          ),
+                      },
+                    );
+              if (kind._tag === "None") {
+                yield* unstored("Unsupported");
+                return returned;
+              }
+              if (
+                kind._tag === "Bytes" &&
+                (kind.body?.length ?? 0) > maxStoredBytes
+              ) {
+                yield* unstored("TooLarge");
                 return returned;
               }
 
@@ -607,7 +761,7 @@ export const layer = <Id, Requires>(
                 Effect.suspend(() =>
                   latest.body === undefined
                     ? Effect.void
-                    : Effect.catchCause(
+                    : Effect.matchCauseEffect(
                         store.complete(
                           result.claim,
                           StoredResponse.make(
@@ -616,11 +770,17 @@ export const layer = <Id, Requires>(
                           ),
                           retention,
                         ),
-                        (cause) =>
-                          Effect.logError(
-                            "effect-idempotency: could not store the response",
-                            cause,
-                          ),
+                        {
+                          onSuccess: () => settle("stored"),
+                          onFailure: (cause) =>
+                            Effect.andThen(
+                              Effect.logError(
+                                "effect-idempotency: could not store the response",
+                                cause,
+                              ),
+                              settle("store_error"),
+                            ),
+                        },
                       ),
                 ),
               );
@@ -632,6 +792,7 @@ export const layer = <Id, Requires>(
               // The fiber that reads a streamed response holds the handler's
               // scope open too, through a scope of its own that it closes when
               // it has finished.
+              streaming = kind._tag === "Stream";
               const streamScope =
                 kind._tag === "Stream" ? yield* Scope.make() : undefined;
               if (streamScope !== undefined) {
@@ -650,7 +811,12 @@ export const layer = <Id, Requires>(
                         latest.body = { bytes };
                         return write;
                       },
-                      onDiscard: release,
+                      onTooLarge:
+                        unavailable === undefined
+                          ? undefined
+                          : unstored("TooLarge"),
+                      onDiscard: (reason) =>
+                        Effect.andThen(release, settle(discarded[reason])),
                       scope: streamScope,
                       // Past the lock expiry another request may hold the key,
                       // so a stream nobody reads is not read for longer.

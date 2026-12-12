@@ -13,6 +13,7 @@ export interface Inputs {
   readonly lockExpiry?: Duration.Input | undefined;
   readonly maxStoredBytes?: ByteSize.Input | undefined;
   readonly storeStatus?: ((status: number) => boolean) | undefined;
+  readonly unstorableResponse?: "release" | "retain" | undefined;
 }
 
 /** What the middleware does for one endpoint, every setting decided. */
@@ -29,6 +30,8 @@ export interface Settings {
   readonly maxStoredBytes: number;
   /** Whether a response the handler returned with this status is stored. */
   readonly storeStatus: (status: number) => boolean;
+  /** What happens to the key of a success whose response is not stored. */
+  readonly unstorableResponse: "release" | "retain";
 }
 
 /** A status the handler returned, below 400, is stored unless told otherwise. */
@@ -57,6 +60,7 @@ export const defaults: Settings = {
   lockExpiry: Duration.minutes(5),
   maxStoredBytes: ByteSize.toNumberUnsafe(ByteSize.mebibytes(1)),
   storeStatus: storeSuccessful,
+  unstorableResponse: "release",
 };
 
 /** A header name as RFC 9110 defines a field name: a token. */
@@ -155,6 +159,8 @@ export const resolve = (levels: ReadonlyArray<Inputs>): Check<Settings> => {
   });
   return Result.map(checks, (checked) => ({
     requireKey: first(levels, "requireKey") ?? defaults.requireKey,
+    unstorableResponse:
+      first(levels, "unstorableResponse") ?? defaults.unstorableResponse,
     fingerprintBody:
       first(levels, "fingerprintBody") ?? defaults.fingerprintBody,
     storeStatus:

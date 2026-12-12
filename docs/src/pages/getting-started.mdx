@@ -32,16 +32,13 @@ npm install effect-idempotency effect @effect/platform-bun
 for the server of this guide, which runs on Bun: on another runtime, install
 Effect's package for it instead.
 
-:::warning[Not in a published version yet]
-Version 0.0.1 exports `IdempotencyKey` alone. The middleware and the stores
-this guide uses are merged and will be in the next release. Until then the
-guide runs against the
-[repository](https://github.com/KaiSpencer/effect-idempotency) only.
-:::
+`IdempotencyClient`, which the client step uses, is merged and will be in
+the next release. Version 0.1.0 has the rest: on it, send the key by hand as
+[Errors](/errors#handling-them-in-a-client) shows.
 
 ### Declare the middleware in the API
 
-`Idempotency.Service` declares a middleware class with the four
+`Idempotency.Service` declares a middleware class with the five
 [idempotency errors](/errors) already on it. Add it to the endpoints that must
 not run twice, and declare the header with `IdempotencyKey.FromHeader`.
 
@@ -84,8 +81,10 @@ supports.
 
 ### Send a key from the client
 
-The generated client takes an `IdempotencyKey`, a branded string that
-`IdempotencyKey.IdempotencyKey.make` checks, and sends it in the quoted form.
+`IdempotencyClient.run` makes one key for the operation, passes it to the
+call, and sends the same key again on every retry. `IdempotencyClient.layer`
+is the client half of the middleware: it tells `run` which calls the server
+protects, so only those are retried.
 
 ```ts twoslash [Client.ts]
 // @filename: Api.ts
@@ -96,22 +95,23 @@ The generated client takes an `IdempotencyKey`, a branded string that
 // [!include ~/snippets/Client.ts]
 ```
 
-Create one key per operation and keep it for every retry of that operation. A
-new key is a new operation.
+`run` retries a call that was answered
+[`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress), `409`, or
+whose connection failed
+before the answer came back, with a short backoff. Every other error comes
+back as the endpoint declares it. A new `run` is a new operation, with a new
+key. [Retrying from a client](/client) has the rules and the options.
 
 ### Try it
 
-Run the server, then the client. Both calls return the same payment:
+Run the server, then the client. It prints the payment:
 
 ```ts
-{
-  first: { id: "9aa37d43-3a39-46e8-9787-3d42cfe0c6f2", amount: 5 },
-  retry: { id: "9aa37d43-3a39-46e8-9787-3d42cfe0c6f2", amount: 5 },
-}
+{ id: "9aa37d43-3a39-46e8-9787-3d42cfe0c6f2", amount: 5 }
 ```
 
-The same over plain HTTP. The second response carries
-`Idempotent-Replayed: true`:
+Over plain HTTP, send the same request twice with one key. Both answers are
+the same payment, and the second carries `Idempotent-Replayed: true`:
 
 ```bash
 curl -i -X POST http://localhost:3000/payments \
@@ -133,6 +133,8 @@ idempotent-replayed: true
 
 ## Next steps
 
+- [Retrying from a client](/client): what `IdempotencyClient.run` retries,
+  and how to keep a key across a restart.
 - [How a request is answered](/behaviour/requests): every answer the
   middleware can give, and when.
 - [Scope](/behaviour/scope): why the scope is required, and what a constant

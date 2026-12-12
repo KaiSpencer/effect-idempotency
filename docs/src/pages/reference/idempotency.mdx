@@ -95,6 +95,9 @@ middleware class.
 
 For each request the middleware reads the key and claims it in the store.
 [How a request is answered](/behaviour/requests) lists every outcome.
+It counts each outcome in the metrics of
+[`IdempotencyMetrics`](/reference/idempotency-metrics), and times and traces
+each store call. See [Metrics and tracing](/behaviour/observability).
 
 ## Options
 
@@ -110,6 +113,7 @@ The options of [`layer`](#layer).
 | `fingerprintBody`    | `boolean`                         | `true`        | Whether the body is part of the fingerprint.                               |
 | `fingerprintHeaders` | `ReadonlyArray<string>`           | None          | Request headers whose values are part of the fingerprint.                  |
 | `storeStatus`        | `(status: number) => boolean`     | Below 400     | Which statuses of a response the handler returns are stored.               |
+| `unstorableResponse` | `"release" \| "retain"`           | `"release"`   | What happens to the key of a success whose response is not stored.         |
 
 - **`scope`**: a key is unique within its scope, so two callers that send the
   same key do not see each other's responses. Return the caller's id on an API
@@ -121,9 +125,15 @@ The options of [`layer`](#layer).
   so make it longer than the slowest handler. See
   [Disconnects and failures](/behaviour/failures#a-process-that-dies).
 - **`maxStoredBytes`**: a larger response is sent whole but not stored, and its
-  key is released, so a retry runs the handler again. It applies to streamed
-  responses too, and bounds the memory their copy takes. See
+  key is released, so a retry runs the handler again, unless
+  `unstorableResponse` is `"retain"`. It applies to streamed responses too,
+  and bounds the memory their copy takes. See
   [Streams and uploads](/behaviour/streams#the-size-limit).
+- **`unstorableResponse`**: with `"retain"`, a request that succeeded with a
+  response over `maxStoredBytes`, or whose body is a file or form data, keeps
+  its key for the `retention`, and a retry fails with
+  `IdempotencyKeyResponseUnavailable` without running the handler. See
+  [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 
 Every option but `scope` is a default: an endpoint or a group replaces it with
 the [annotation](#annotations) of the same name. See
@@ -212,7 +222,7 @@ const create = HttpApiEndpoint.post("create", "/payments", {
 
 ## errors
 
-The errors every idempotency middleware declares, as a tuple of the four
+The errors every idempotency middleware declares, as a tuple of the five
 classes of [`IdempotencyError`](/reference/idempotency-error). `Errors` is its
 type.
 
@@ -223,7 +233,7 @@ Idempotency.errors;
 //          ^?
 ```
 
-`Service` passes it as the middleware's `error`, which is what puts the four
+`Service` passes it as the middleware's `error`, which is what puts the five
 problems in the OpenAPI document and in a generated client's error channel.
 
 ## replayedHeader
