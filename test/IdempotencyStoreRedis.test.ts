@@ -177,14 +177,19 @@ if (redisUrl !== undefined) {
 
         expect(yield* tag(other, "k")).toBe("Claimed");
         expect(yield* tag(store, "k")).toBe("InProgress");
-        const [, keys] = yield* redis.send<[string, Array<string>]>(
-          "SCAN",
-          "0",
-          "MATCH",
-          `${prefix}:*`,
-          "COUNT",
-          "1000",
-        );
+        // `SCAN` need not return every match in one call.
+        const keys: Array<string> = [];
+        let cursor = "0";
+        do {
+          const [next, found] = yield* redis.send<[string, Array<string>]>(
+            "SCAN",
+            cursor,
+            "MATCH",
+            `${prefix}:*`,
+          );
+          keys.push(...found);
+          cursor = next;
+        } while (cursor !== "0");
         expect([...keys].sort()).toEqual([
           `${prefix}:["scope","k"]`,
           `${prefix}:other:["scope","k"]`,

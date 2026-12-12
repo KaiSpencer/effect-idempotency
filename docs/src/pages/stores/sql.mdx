@@ -9,7 +9,7 @@ that shares the database shares the keys, and they survive a restart.
 from any of Effect's clients for them: for MySQL, `@effect/sql-mysql2`.
 
 - On another database the layer fails to build.
-- MySQL must be 8.0 or later, with InnoDB.
+- MySQL must be 8.0 or later, with InnoDB. The tests run on 8.4.
 - SQLite must be 3.35 or later, the first with `RETURNING`. On an older one
   the layer builds and every claim fails.
 - The layer creates its table and an index if they do not exist, so the
@@ -160,10 +160,10 @@ at the same moment only one gets it.
 
 MySQL has no `RETURNING`, so there a claim is that insert and a read of the
 row, in a transaction: the insert locks the row until the read. InnoDB can end
-a claim and a sweep that wait for each other by rolling one of them back, and
-the store then runs it again. Inside the application's transaction it does
-not: InnoDB has rolled back the whole transaction, and the claim fails with
-the error.
+a claim or a completion and a sweep that wait for each other by rolling one of
+them back, and the store then runs it again. Inside the application's
+transaction it does not: InnoDB has rolled back the whole transaction, and the
+operation fails with the error.
 
 That holds while the claim's lock has not expired. After `lockExpiry` another
 request can take the key, even if the first is still running: see

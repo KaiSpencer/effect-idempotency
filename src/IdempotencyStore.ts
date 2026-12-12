@@ -177,8 +177,8 @@ export type RedisOptions = redisStore.Options;
  * `@effect/platform-bun` or `NodeRedis.layer` of `@effect/platform-node`.
  *
  * Every server that shares the Redis shares the keys. Each key is one Redis
- * key, a hash, changed only by Lua scripts, so a claim is atomic and the store
- * works on a Redis Cluster too. Redis removes a key itself once nobody will
+ * key, a hash, changed only by Lua scripts, so a claim is atomic. Redis
+ * removes a key itself once nobody will
  * read it again: a response at the end of its retention, a claim a day after
  * its lock expired. So nothing sweeps, and the layer starts no fiber.
  *

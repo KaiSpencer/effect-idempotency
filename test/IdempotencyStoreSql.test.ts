@@ -920,28 +920,32 @@ for (const backend of backends) {
         }));
 
       /**
-       * The deadlock a sweep and a claim can get into. The other transaction
-       * has written rows elsewhere and, as a sweep does, locked a range of
-       * the index on `expires_at`, gaps included. The claim locks its row,
-       * and then waits to put the row's new expiry into a locked gap. The
-       * other transaction then reads the row to delete it, and waits for the
-       * claim. InnoDB ends the transaction that has done less, the claim's.
+       * The deadlock a sweep can get into with a claim or a completion. The
+       * other transaction has written rows elsewhere and, as a sweep does,
+       * locked a range of the index on `expires_at` from `lockedFrom` up,
+       * gaps included. The operation locks the row of `k`, and then waits to
+       * put the row's new expiry into that locked gap. The other transaction
+       * then reads the row to delete it, and waits for the operation. InnoDB
+       * ends the transaction that has done less, the operation's.
        */
-      const deadlock = (
-        claimIn: (
+      const deadlock = <B, A>(options: {
+        /** Writes the row of `k`, all below `lockedFrom`. */
+        readonly prepare: (
+          store: Store,
+          insert: Effect.Success<ReturnType<typeof setup>>["insert"],
+        ) => Effect.Effect<B, unknown>;
+        readonly lockedFrom: number;
+        readonly operation: (
           sql: SqlClient.SqlClient,
-          claiming: Effect.Effect<
-            IdempotencyStore.ClaimResult,
-            IdempotencyStore.IdempotencyStoreError
-          >,
-        ) => Effect.Effect<IdempotencyStore.ClaimResult, unknown>,
-      ) =>
+          store: Store,
+          prepared: B,
+        ) => Effect.Effect<A, unknown>;
+      }) =>
         Effect.gen(function* () {
           const { connect, insert, open, sql } = yield* setup(backend);
           const { store } = yield* open();
           yield* sql`CREATE TABLE payments (id VARCHAR(255) PRIMARY KEY)`;
-          // A response whose retention is over: the key is free.
-          yield* insert([{ key: "k", expiresAt: 0, response: responseJson }]);
+          const prepared = yield* options.prepare(store, insert);
           const other = yield* connect;
           const table = other(sqlStore.defaultTable);
           const index = other(`${sqlStore.defaultTable}_expires_at_idx`);
@@ -962,7 +966,7 @@ for (const backend of backends) {
                 otherPid = Number(found[0]?.pid);
                 yield* other`
                   SELECT token FROM ${table} FORCE INDEX (${index})
-                  WHERE expires_at >= 1000 FOR UPDATE`;
+                  WHERE expires_at >= ${options.lockedFrom} FOR UPDATE`;
                 yield* locked.open;
                 yield* read.await;
                 yield* other`SELECT token FROM ${table} WHERE id = ${row} FOR UPDATE`;
@@ -970,8 +974,8 @@ for (const backend of backends) {
             ),
           );
           yield* locked.await;
-          const claiming = yield* Effect.forkChild(
-            claimIn(sql, claim(store, "k")),
+          const operating = yield* Effect.forkChild(
+            options.operation(sql, store, prepared),
           );
           expect(yield* until(blockedBy(sql, otherPid))).toBe(true);
           yield* read.open;
@@ -984,20 +988,58 @@ for (const backend of backends) {
               (found) => found.length,
             ),
           ).toBe(10);
-          return yield* Effect.exit(Fiber.join(claiming));
+          return {
+            exit: yield* Effect.exit(Fiber.join(operating)),
+            tag: tag(store, "k"),
+          };
+        });
+
+      /** A claim of `k`, a free key whose expired response is below 1000. */
+      const claimDeadlock = (
+        claimIn: (
+          sql: SqlClient.SqlClient,
+          claiming: Effect.Effect<
+            IdempotencyStore.ClaimResult,
+            IdempotencyStore.IdempotencyStoreError
+          >,
+        ) => Effect.Effect<IdempotencyStore.ClaimResult, unknown>,
+      ) =>
+        deadlock({
+          prepare: (_, insert) =>
+            insert([{ key: "k", expiresAt: 0, response: responseJson }]),
+          lockedFrom: 1000,
+          operation: (sql, store) => claimIn(sql, claim(store, "k")),
         });
 
       test("tries a claim again that lost a deadlock", () =>
         Effect.gen(function* () {
-          const exit = yield* deadlock((_, claiming) => claiming);
+          const { exit } = yield* claimDeadlock((_, claiming) => claiming);
           expect(exit).toMatchObject(Exit.succeed({ _tag: "Claimed" }));
+        }));
+
+      // A completion after the lock expired, which nobody took over. Lost,
+      // the response would not be stored, and the retry would run the
+      // handler again.
+      test("tries a completion again that lost a deadlock", () =>
+        Effect.gen(function* () {
+          const { exit, tag: after } = yield* deadlock({
+            prepare: (store) =>
+              Effect.tap(claimed(store, "k"), () =>
+                TestClock.adjust(lockExpiry),
+              ),
+            lockedFrom: Duration.toMillis(lockExpiry) + 1,
+            operation: (_, store, held) =>
+              store.complete(held, response, retention),
+          });
+          expect(Exit.isSuccess(exit)).toBe(true);
+          expect(yield* after).toBe("Completed");
         }));
 
       // InnoDB rolled back the whole transaction, and not only the claim's
       // savepoint: trying the claim again would run it outside of it.
       test("fails a claim that lost a deadlock in the application's transaction", () =>
         Effect.gen(function* () {
-          const exit = yield* deadlock((sql, claiming) =>
+          const { exit } = yield* claimDeadlock((sql, claiming) =>
             sql.withTransaction(claiming),
           );
           const error = Exit.isFailure(exit)

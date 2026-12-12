@@ -14,6 +14,8 @@ platform packages provide:
   [`redis`](https://www.npmjs.com/package/redis) (node-redis).
 
 The package itself depends on neither: the application picks the client.
+Effect marks `Redis` unstable, so a new Effect version can change it before
+this package does.
 
 Redis must:
 
@@ -96,8 +98,9 @@ the same moment only one gets it. The store loads its scripts once and runs
 them by their hash; when Redis has forgotten them, after a restart, a failover
 or `SCRIPT FLUSH`, it loads them again.
 
-A script touches one key, so the store works on a Redis Cluster as it does on
-one server.
+A script touches one key, as a Redis Cluster requires. But neither
+`BunRedis` nor `NodeRedis` connects to a cluster: they talk to one server, a
+primary or a proxy in front of a cluster.
 
 That holds while the claim's lock has not expired. After `lockExpiry` another
 request can take the key, even if the first is still running: see

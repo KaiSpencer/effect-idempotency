@@ -56,21 +56,25 @@ const millis = (value: number): string =>
  *
  * A script answers with strings alone: Lua's `nil` and `false` read
  * differently over RESP2 and RESP3.
+ *
+ * The scripts are made when the store is, so that a program that never
+ * builds the store need not load `Redis` at all.
  */
 
 /** ARGV: fingerprint, token, now, expires_at, ttl. */
-const claimScript = Redis.script(
-  (
-    key: string,
-    fingerprint: string,
-    token: string,
-    now: string,
-    expiresAt: string,
-    ttl: string,
-  ) => [key, fingerprint, token, now, expiresAt, ttl],
-  {
-    numberOfKeys: 1,
-    lua: `
+const claimScript = () =>
+  Redis.script(
+    (
+      key: string,
+      fingerprint: string,
+      token: string,
+      now: string,
+      expiresAt: string,
+      ttl: string,
+    ) => [key, fingerprint, token, now, expiresAt, ttl],
+    {
+      numberOfKeys: 1,
+      lua: `
 local entry = redis.call("HMGET", KEYS[1], "fingerprint", "expires_at", "response")
 if entry[2] and tonumber(entry[2]) > tonumber(ARGV[3]) then
   return { "held", entry[1], entry[3] or "" }
@@ -80,26 +84,27 @@ redis.call("HSET", KEYS[1], "fingerprint", ARGV[1], "token", ARGV[2], "expires_a
 redis.call("PEXPIRE", KEYS[1], ARGV[5])
 return { "claimed" }
 `,
-  },
-).withReturnType<unknown>();
+    },
+  ).withReturnType<unknown>();
 
 /**
  * ARGV: token, now, expires_at, ttl, response. A response past its retention
  * is gone, whether or not Redis has removed the key yet, so a claim cannot
  * bring it back.
  */
-const completeScript = Redis.script(
-  (
-    key: string,
-    token: string,
-    now: string,
-    expiresAt: string,
-    ttl: string,
-    response: string,
-  ) => [key, token, now, expiresAt, ttl, response],
-  {
-    numberOfKeys: 1,
-    lua: `
+const completeScript = () =>
+  Redis.script(
+    (
+      key: string,
+      token: string,
+      now: string,
+      expiresAt: string,
+      ttl: string,
+      response: string,
+    ) => [key, token, now, expiresAt, ttl, response],
+    {
+      numberOfKeys: 1,
+      lua: `
 local entry = redis.call("HMGET", KEYS[1], "token", "expires_at", "response")
 if entry[1] ~= ARGV[1] then return "void" end
 if entry[3] and tonumber(entry[2]) <= tonumber(ARGV[2]) then return "expired" end
@@ -107,13 +112,12 @@ redis.call("HSET", KEYS[1], "response", ARGV[5], "expires_at", ARGV[3])
 redis.call("PEXPIRE", KEYS[1], ARGV[4])
 return "stored"
 `,
-  },
-).withReturnType<unknown>();
+    },
+  ).withReturnType<unknown>();
 
 /** ARGV: token. */
-const releaseScript = Redis.script(
-  (key: string, token: string) => [key, token],
-  {
+const releaseScript = () =>
+  Redis.script((key: string, token: string) => [key, token], {
     numberOfKeys: 1,
     lua: `
 local entry = redis.call("HMGET", KEYS[1], "token", "response")
@@ -123,8 +127,7 @@ if entry[1] == ARGV[1] and not entry[2] then
 end
 return "void"
 `,
-  },
-).withReturnType<unknown>();
+  }).withReturnType<unknown>();
 
 const fail = (cause: unknown) => new IdempotencyStoreError({ cause });
 
@@ -139,9 +142,9 @@ export const make = Effect.fnUntraced(function* (
   const redis = yield* Redis.Redis;
   const random = yield* SecureRandom.SecureRandom;
   const prefix = options?.prefix ?? defaultPrefix;
-  const runClaim = redis.eval(claimScript);
-  const runComplete = redis.eval(completeScript);
-  const runRelease = redis.eval(releaseScript);
+  const runClaim = redis.eval(claimScript());
+  const runComplete = redis.eval(completeScript());
+  const runRelease = redis.eval(releaseScript());
 
   // Built here and not at the top of the module: `IdempotencyStore.ts`
   // imports this file, so its schemas do not exist yet when this one loads.

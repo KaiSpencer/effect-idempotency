@@ -10,7 +10,7 @@ import type { Statements } from "./sqlStore.ts";
  */
 export const identity = (scope: string, key: string): string =>
   JSON.stringify([scope, key]).replace(
-    /[\u0080-￿]/g,
+    /[\u0080-\uffff]/g,
     (character) =>
       `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
@@ -34,8 +34,10 @@ const decodeDeleted = Schema.decodeUnknownEffect(Deleted);
  *   upsert locks the row, so nobody can change it before the read.
  * - **A deadlock**, which InnoDB ends by rolling back one of the
  *   transactions in it, is tried again when the transaction was the
- *   store's own. A claim and a sweep can deadlock on the index of
- *   `expires_at`.
+ *   store's own. A sweep can deadlock with a claim or a completion on the
+ *   index of `expires_at`: each locks its row, then writes the row's new
+ *   expiry into a gap of the index the sweep has locked. A retry is safe,
+ *   as every statement checks its conditions again.
  * - **Within the application's transaction** the statements run as they
  *   are, without a savepoint: a deadlock rolls back that whole transaction,
  *   savepoints and all, so the error is the application's to handle, and
@@ -109,18 +111,20 @@ export const statements = (
       );
     },
 
-    complete: (claim, response, expiresAt, now) => sql`
-      UPDATE ${table}
-      SET response = ${response}, expires_at = ${expiresAt}
-      WHERE id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
-        AND (response IS NULL OR expires_at > ${now})
-    `,
+    complete: (claim, response, expiresAt, now) =>
+      atomically(sql`
+        UPDATE ${table}
+        SET response = ${response}, expires_at = ${expiresAt}
+        WHERE id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
+          AND (response IS NULL OR expires_at > ${now})
+      `),
 
-    release: (claim) => sql`
-      DELETE FROM ${table}
-      WHERE id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
-        AND response IS NULL
-    `,
+    release: (claim) =>
+      atomically(sql`
+        DELETE FROM ${table}
+        WHERE id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
+          AND response IS NULL
+      `),
 
     // A delete reads each row as it is now, after waiting for whoever has it
     // locked, so a key claimed again in the meantime no longer matches.
