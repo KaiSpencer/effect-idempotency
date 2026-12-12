@@ -47,27 +47,30 @@ its response, with one of these values of `outcome`. Only `stored`, the two
 `_retained` outcomes and `store_error` keep the key: the others release it, so
 a retry runs the handler again, side effects included.
 
-| `outcome`             | The response                                                                   |
-| --------------------- | ------------------------------------------------------------------------------ |
-| `stored`              | was written to the store, and is replayed to a retry.                          |
-| `store_error`         | could not be written the first time. The key stays claimed until `lockExpiry`. |
-| `handler_failed`      | was not made: the handler failed or died.                                      |
-| `error_status`        | had a status of 400 or above.                                                  |
-| `unstorable`          | had a body that is a file or form data.                                        |
-| `over_limit`          | had a body over `maxStoredBytes`, streamed or not.                             |
-| `unstorable_retained` | as `unstorable`, under `unstorableResponse: "retain"`: the key is kept.        |
-| `over_limit_retained` | as `over_limit`, under `unstorableResponse: "retain"`: the key is kept.        |
-| `stream_failed`       | was a stream that failed, or that was interrupted when the layer was released. |
-| `stream_abandoned`    | was a stream its client had left, still running when `lockExpiry` had passed.  |
+| `outcome`             | The response                                                                                                                        |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `stored`              | was written to the store, and is replayed to a retry.                                                                               |
+| `store_error`         | could not be written the first time, nor, under `"retain"`, the record kept in its place. The key stays claimed until `lockExpiry`. |
+| `handler_failed`      | was not made: the handler failed or died.                                                                                           |
+| `error_status`        | had a status of 400 or above.                                                                                                       |
+| `unstorable`          | had a body that is a file or form data.                                                                                             |
+| `over_limit`          | had a body over `maxStoredBytes`, streamed or not.                                                                                  |
+| `unstorable_retained` | as `unstorable`, under `unstorableResponse: "retain"`: the key is kept.                                                             |
+| `over_limit_retained` | as `over_limit`, under `unstorableResponse: "retain"`: the key is kept.                                                             |
+| `stream_failed`       | was a stream that failed, or that was interrupted when the layer was released.                                                      |
+| `stream_abandoned`    | was a stream its client had left, still running when `lockExpiry` had passed.                                                       |
 
 A streamed response is counted when the middleware has read it to the end,
 which can be after the client has. See [Streams and uploads](/behaviour/streams).
 
 `over_limit` and `stream_abandoned` are the outcomes to watch: each is a
 response a retry cannot get, so the retry runs the handler again. Raise
-`maxStoredBytes`, or `lockExpiry`, if they are not zero, or set
-`unstorableResponse: "retain"`, which counts the first as
-`over_limit_retained` and answers its retries `410`, counted `unavailable`. See
+`maxStoredBytes`, or `lockExpiry`, if they are not zero. Or set
+`unstorableResponse: "retain"`, which keeps the key instead: `over_limit` is
+then counted `over_limit_retained`, `unstorable` is counted
+`unstorable_retained`, and their retries are answered `410`, counted
+`unavailable`. It does not change `stream_abandoned`: a stream nobody read to
+its end did not finish, so its key is still released. See
 [Limits](/behaviour/limits).
 
 ### Store calls
