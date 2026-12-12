@@ -9,4 +9,8 @@ Add per-endpoint options. An endpoint or a group now sets any setting of `Idempo
 - `Idempotency.FingerprintHeaders`: request headers whose values are part of the fingerprint. The values are hashed with SHA-256, with the request's scope and key, before they reach the store. Without any, fingerprints are as before.
 - `Idempotency.StoreStatus`: which statuses of a response the handler returns are stored, below 400 by default. A status of 500 or above, the 413, 415 and 426 that `HttpApi` answers itself, and 408, 409, 425 and 429 are never stored, and neither is a response of 400 or above without a body. A predicate that throws stores nothing and releases the key.
 
+- `Idempotency.UnstorableResponse`, for the `unstorableResponse` option. A status `StoreStatus` refuses, and every response under a retention of zero, releases its key whatever it says.
+
+`IdempotencyMetrics` counts a request without a key where it is optional as `skipped`, and a status below 400 that `StoreStatus` refuses, or a response under a retention of zero, as `not_stored`.
+
 `Idempotency.layer` takes the matching new options `requireKey`, `fingerprintBody`, `fingerprintHeaders` and `storeStatus`. When a value cannot be used, such as a duration that does not parse or a header name that is not a token, the layer fails to build, and an annotation that cannot be used fails the layer of its endpoint's group, so the server does not start.

@@ -16,6 +16,7 @@ import { Idempotency } from "effect-idempotency";
 | [`MaxStoredBytes`](#annotations)      | Annotation | An endpoint's `maxStoredBytes`.                        |
 | [`FingerprintHeaders`](#annotations)  | Annotation | Request headers that are part of the fingerprint.      |
 | [`StoreStatus`](#annotations)         | Annotation | Which statuses of a returned response are stored.      |
+| [`UnstorableResponse`](#annotations)  | Annotation | An endpoint's `unstorableResponse`.                    |
 | [`errors`](#errors)                   | Constant   | The errors every idempotency middleware declares.      |
 | [`Errors`](#errors)                   | Type       | The type of `errors`.                                  |
 | [`replayedHeader`](#replayedheader)   | Constant   | The header a replayed response carries.                |
@@ -219,6 +220,7 @@ const create = HttpApiEndpoint.post("create", "/payments", {
 | `FingerprintBody`    | `boolean`                     | `fingerprintBody`    |
 | `FingerprintHeaders` | `ReadonlyArray<string>`       | `fingerprintHeaders` |
 | `StoreStatus`        | `(status: number) => boolean` | `storeStatus`        |
+| `UnstorableResponse` | `"release" \| "retain"`       | `unstorableResponse` |
 
 ## errors
 

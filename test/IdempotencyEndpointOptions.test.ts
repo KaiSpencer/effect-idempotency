@@ -10,6 +10,7 @@ import {
   Fiber,
   Latch,
   Layer,
+  Metric,
   Schema,
   type Scope,
   Stream,
@@ -31,7 +32,12 @@ import {
   OpenApi,
 } from "effect/http-api";
 import { TestClock } from "effect/testing";
-import { Idempotency, IdempotencyKey, IdempotencyStore } from "../src/index.ts";
+import {
+  Idempotency,
+  IdempotencyKey,
+  IdempotencyMetrics,
+  IdempotencyStore,
+} from "../src/index.ts";
 import {
   describe,
   expect,
@@ -105,6 +111,9 @@ const Orders = HttpApiGroup.make("orders")
     post("ephemeral").annotate(Idempotency.Retention, 0),
     post("slow").annotate(Idempotency.LockExpiry, "1 minute"),
     post("bodied").annotate(Idempotency.MaxStoredBytes, 0),
+    post("retained")
+      .annotate(Idempotency.MaxStoredBytes, 0)
+      .annotate(Idempotency.UnstorableResponse, "retain"),
     HttpApiEndpoint.post("empty", "/empty", { headers }).annotate(
       Idempotency.MaxStoredBytes,
       0,
@@ -202,6 +211,7 @@ const handlers = Layer.mergeAll(
           .handle("ephemeral", order)
           .handle("slow", order)
           .handle("bodied", order)
+          .handle("retained", order)
           .handle("empty", () => Effect.asVoid(run))
           .handle("refused", refused)
           .handle("refusedByDefault", refused)
@@ -280,7 +290,13 @@ const withKey = (options?: {
 };
 
 type OrderEndpoint =
-  "create" | "quick" | "optional" | "ephemeral" | "slow" | "bodied";
+  | "create"
+  | "quick"
+  | "optional"
+  | "ephemeral"
+  | "slow"
+  | "bodied"
+  | "retained";
 
 /** Calls an endpoint that answers an `Order`, and returns its run number. */
 const call = (
@@ -692,4 +708,83 @@ describe("Idempotency endpoint options that cannot be used", () => {
         );
       }),
   );
+});
+
+describe("Idempotency endpoint options with unstorable responses", () => {
+  test("keeps the key of a response an endpoint cannot store, when it says so", () =>
+    Effect.gen(function* () {
+      expect(yield* call("retained")).toBe(1);
+      const error = yield* Effect.flip(call("retained"));
+      expect(error._tag).toBe("IdempotencyKeyResponseUnavailable");
+      expect(yield* count).toBe(1);
+    }));
+
+  it.effect("releases a status the endpoint refuses, even under retain", () =>
+    Effect.gen(function* () {
+      yield* refusalResponse("refusedByDefault");
+      const retry = yield* refusalResponse("refusedByDefault");
+      expect(retry.status).toBe(422);
+      expect(retry.headers[Idempotency.replayedHeader]).toBeUndefined();
+      expect(yield* count).toBe(2);
+      // A success over the size limit is still retained, from the layer.
+      yield* call("bodied");
+      expect((yield* Effect.flip(call("bodied")))._tag).toBe(
+        "IdempotencyKeyResponseUnavailable",
+      );
+    }).pipe(Effect.provide(environmentWith({ unstorableResponse: "retain" }))),
+  );
+});
+
+describe("Idempotency endpoint options in the metrics", () => {
+  const outcome = (metric: typeof IdempotencyMetrics.requests, value: string) =>
+    Effect.map(
+      Metric.value(metric.pipe(Metric.withAttributes({ outcome: value }))),
+      (state) => Number(state.count),
+    );
+
+  const test = <A, E>(
+    label: string,
+    self: () => Effect.Effect<
+      A,
+      E,
+      Layer.Success<typeof environment> | TestServices | Scope.Scope
+    >,
+  ): void => {
+    it.effect(label, () =>
+      Effect.suspend(self).pipe(
+        Effect.provide(environment),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+      ),
+    );
+  };
+
+  test("counts a request without an optional key as skipped", () =>
+    Effect.gen(function* () {
+      yield* call("optional", { key: undefined });
+      yield* Effect.ignore(call("create", { key: undefined }));
+      expect(yield* outcome(IdempotencyMetrics.requests, "skipped")).toBe(1);
+      expect(yield* outcome(IdempotencyMetrics.requests, "missing_key")).toBe(
+        1,
+      );
+      expect(yield* outcome(IdempotencyMetrics.requests, "claimed")).toBe(0);
+    }));
+
+  test("counts a response kept for no time as not stored", () =>
+    Effect.gen(function* () {
+      yield* call("ephemeral");
+      expect(yield* outcome(IdempotencyMetrics.responses, "not_stored")).toBe(
+        1,
+      );
+      expect(yield* outcome(IdempotencyMetrics.responses, "stored")).toBe(0);
+    }));
+
+  test("counts an allowed error status as stored, and a refused one as an error status", () =>
+    Effect.gen(function* () {
+      yield* refusalResponse("refused");
+      yield* refusalResponse("gone", { key: "k2" });
+      expect(yield* outcome(IdempotencyMetrics.responses, "stored")).toBe(1);
+      expect(yield* outcome(IdempotencyMetrics.responses, "error_status")).toBe(
+        1,
+      );
+    }));
 });

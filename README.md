@@ -111,8 +111,8 @@ has the details.
 The options of `Idempotency.layer` are defaults. An endpoint or a group
 replaces any of them with an annotation: `RequireKey` (an optional key),
 `Retention`, `LockExpiry`, `MaxStoredBytes`, `FingerprintBody`,
-`FingerprintHeaders` (headers whose hashed values join the fingerprint) and
-`StoreStatus` (which statuses are stored). The endpoint's annotation wins,
+`FingerprintHeaders` (headers whose hashed values join the fingerprint),
+`StoreStatus` (which statuses are stored) and `UnstorableResponse`. The endpoint's annotation wins,
 then the group's, then the layer's option.
 
 ```ts

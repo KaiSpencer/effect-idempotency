@@ -13,6 +13,7 @@ annotation, as it already can with `Idempotency.FingerprintBody`.
 | `FingerprintBody`    | `fingerprintBody`    | `true`        | Whether the body is part of the fingerprint.                          |
 | `FingerprintHeaders` | `fingerprintHeaders` | None          | Request headers whose values are part of the fingerprint.             |
 | `StoreStatus`        | `storeStatus`        | Below 400     | Which statuses of a response the handler returns are stored.          |
+| `UnstorableResponse` | `unstorableResponse` | `"release"`   | What happens to the key of a success whose response is not stored.    |
 
 ## Which value wins
 
@@ -244,6 +245,16 @@ apart. Give such a response a body to store it.
 
 A predicate that throws stores nothing: the handler has already run, so its
 response is sent, the key is released, and the error is logged.
+
+A status the predicate refuses is not a result to keep, so its key is always
+released, whatever `UnstorableResponse` says, and so is every key on an
+endpoint with a `Retention` of zero. `UnstorableResponse` decides only for a
+response whose status may be stored but whose body cannot: one over
+`MaxStoredBytes`, or a file or form data. See
+[What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
+The metrics count a refused status as `error_status`, or `not_stored` below
+400, and a request without a key where it is optional as `skipped`: see
+[Metrics and tracing](/behaviour/observability).
 
 A stored response with an error status is replayed like any other, with the
 `Idempotent-Replayed: true` header, and with any change the handler made to it
