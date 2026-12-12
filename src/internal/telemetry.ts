@@ -24,7 +24,7 @@ const responses = series(IdempotencyMetrics.responseOutcomes, (outcome) =>
 );
 
 const storeDuration = series(IdempotencyMetrics.storeOperations, (operation) =>
-  series(["success", "failure"], (outcome) =>
+  series(IdempotencyMetrics.storeOutcomes, (outcome) =>
     Metric.withAttributes(IdempotencyMetrics.storeDuration, {
       operation,
       outcome,
@@ -50,18 +50,27 @@ export const request = (
  */
 export const response = (
   outcome: IdempotencyMetrics.ResponseOutcome,
-  lockExpired: boolean,
+  options: {
+    readonly lockExpired: boolean;
+    /**
+     * Whether to set the outcome on the current span. Not from the fiber that
+     * reads a stream: the request's span may or may not have ended by then.
+     */
+    readonly annotate: boolean;
+  },
 ): Effect.Effect<void> =>
   Effect.andThen(
     Metric.update(responses[outcome], 1),
     Effect.andThen(
-      lockExpired
+      options.lockExpired
         ? Metric.update(IdempotencyMetrics.lockExpired, 1)
         : Effect.void,
-      Effect.annotateCurrentSpan(
-        IdempotencyMetrics.spanAttributes.response,
-        outcome,
-      ),
+      options.annotate
+        ? Effect.annotateCurrentSpan(
+            IdempotencyMetrics.spanAttributes.response,
+            outcome,
+          )
+        : Effect.void,
     ),
   );
 
@@ -81,7 +90,12 @@ const timed = <A, E>(
         ),
       ),
     ),
-  ).pipe(Effect.withSpan(IdempotencyMetrics.spanNames[operation]));
+  ).pipe(
+    // The stack would always point here, so it is not captured.
+    Effect.withSpan(IdempotencyMetrics.spanNames[operation], undefined, {
+      captureStackTrace: false,
+    }),
+  );
 
 /** The store, with each call timed and traced. */
 export const instrumentStore = (

@@ -7,15 +7,16 @@ import {
   Context,
   Deferred,
   Effect,
+  Exit,
   Fiber,
   Layer,
   Metric,
   Schema,
-  type Scope,
+  Scope,
   Stream,
   Tracer,
 } from "effect";
-import { HttpServer, HttpServerResponse } from "effect/http";
+import { HttpEffect, HttpServer, HttpServerResponse } from "effect/http";
 import {
   HttpApi,
   HttpApiBuilder,
@@ -60,6 +61,9 @@ const Respond = Schema.Literals([
   "streamLarge",
   "streamFail",
   "hold",
+  "changed",
+  "streamChanged",
+  "streamHang",
 ]);
 
 const Api = HttpApi.make("metrics-test").add(
@@ -96,6 +100,14 @@ class Gate extends Context.Service<
 
 const text = (...chunks: ReadonlyArray<string>) =>
   Stream.encodeText(Stream.fromIterable(chunks));
+
+/**
+ * Registers a change to the response, as `HttpApiBuilder.securitySetCookie`
+ * does, so the middleware stores it a second time.
+ */
+const markResponse = HttpEffect.appendPreResponseHandler((_request, response) =>
+  Effect.succeed(HttpServerResponse.setHeader(response, "x-marked", "yes")),
+);
 
 const Handlers = HttpApiBuilder.group(
   Api,
@@ -136,6 +148,21 @@ const Handlers = HttpApiBuilder.group(
               Stream.concat(text("a"), Stream.fail("the stream broke")),
               { contentType: "text/plain" },
             ),
+          );
+        case "changed":
+          return Effect.as(markResponse, "ok");
+        case "streamChanged":
+          return Effect.as(
+            markResponse,
+            HttpServerResponse.stream(text("a", "b"), {
+              contentType: "text/plain",
+            }),
+          );
+        case "streamHang":
+          return Effect.succeed(
+            HttpServerResponse.stream(Stream.concat(text("a"), Stream.never), {
+              contentType: "text/plain",
+            }),
           );
         case "hold":
           return Effect.as(
@@ -262,6 +289,16 @@ const settled = Effect.gen(function* () {
   }
   throw new Error("The responses were not all counted");
 });
+
+/** Waits, a bounded number of times, until `read` satisfies `done`. */
+const waitFor = <A>(read: Effect.Effect<A>, done: (value: A) => boolean) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      if (done(yield* read)) return;
+      yield* Effect.yieldNow;
+    }
+    throw new Error("The condition never held");
+  });
 
 /**
  * Runs a test against the API, with metrics of its own, and every span it
@@ -491,13 +528,17 @@ describe("IdempotencyMetrics spans", () => {
     Effect.gen(function* () {
       yield* run("ok");
       yield* run("ok");
+      // A streamed response's outcome is left off the span, which may have
+      // ended by the time it is known.
+      yield* run("stream", { key: "stream" });
+      yield* settled;
       const outcomes = spans.flatMap((span) => {
         const outcome = span.attributes.get(
           IdempotencyMetrics.spanAttributes.outcome,
         );
         return outcome === undefined ? [] : [outcome];
       });
-      expect(outcomes).toEqual(["claimed", "replayed"]);
+      expect(outcomes).toEqual(["claimed", "replayed", "claimed"]);
       const response = spans.flatMap((span) => {
         const outcome = span.attributes.get(
           IdempotencyMetrics.spanAttributes.response,
@@ -527,4 +568,49 @@ describe("IdempotencyMetrics spans", () => {
       expect(recorded).not.toContain(secretKey);
       expect(recorded).not.toContain(secretScope);
     }));
+});
+
+describe("IdempotencyMetrics changed responses", () => {
+  test("counts a response stored again when it changes once", () =>
+    Effect.gen(function* () {
+      yield* run("changed", { key: "changed" });
+      yield* run("streamChanged", { key: "streamChanged" });
+      yield* settled;
+      expect(yield* responses).toEqual({ stored: 2 });
+      // The response that is not streamed is written before and after it
+      // changes; the streamed one once it has ended.
+      expect((yield* storeCalls)["complete/success"]).toBeGreaterThanOrEqual(3);
+    }));
+});
+
+describe("IdempotencyMetrics abandoned streams", () => {
+  test("counts a stream its client left, read until the lock expired", () =>
+    Effect.gen(function* () {
+      const client = yield* Effect.forkChild(run("streamHang"));
+      yield* waitFor(requests, (counts) => counts["claimed"] === 1);
+      yield* Fiber.interrupt(client);
+      yield* TestClock.adjust("10 seconds");
+      yield* settled;
+      expect(yield* responses).toEqual({ stream_abandoned: 1 });
+      expect(yield* lockExpired).toBe(1);
+      expect(yield* storeCalls).toEqual({
+        "claim/success": 1,
+        "release/success": 1,
+      });
+    }));
+
+  it.effect("counts a stream interrupted when the layer is released", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const context = yield* Layer.buildWithScope(environment(), scope);
+      const client = yield* Effect.forkChild(
+        Effect.provideContext(run("streamHang"), context),
+      );
+      yield* waitFor(requests, (counts) => counts["claimed"] === 1);
+      yield* Scope.close(scope, Exit.void);
+      yield* Fiber.await(client);
+      yield* settled;
+      expect(yield* responses).toEqual({ stream_failed: 1 });
+    }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+  );
 });

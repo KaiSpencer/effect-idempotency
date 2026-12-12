@@ -368,15 +368,16 @@ export const layer = <Id, Requires>(
               // Counts what became of the response, once: a response that is
               // stored again when it changes is not counted again.
               let settled = false;
+              let streaming = false;
               const settle = (outcome: IdempotencyMetrics.ResponseOutcome) =>
                 Effect.suspend(() => {
                   if (settled) return Effect.void;
                   settled = true;
                   return Effect.flatMap(Clock.currentTimeMillis, (now) =>
-                    Telemetry.response(
-                      outcome,
-                      now - claimedAt >= lockExpiryMillis,
-                    ),
+                    Telemetry.response(outcome, {
+                      lockExpired: now - claimedAt >= lockExpiryMillis,
+                      annotate: !streaming,
+                    }),
                   );
                 });
 
@@ -565,6 +566,7 @@ export const layer = <Id, Requires>(
               // The fiber that reads a streamed response holds the handler's
               // scope open too, through a scope of its own that it closes when
               // it has finished.
+              streaming = kind._tag === "Stream";
               const streamScope =
                 kind._tag === "Stream" ? yield* Scope.make() : undefined;
               if (streamScope !== undefined) {

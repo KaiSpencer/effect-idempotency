@@ -20,9 +20,10 @@ dashboard of your own reads them by name.
 
 ### Requests
 
-Every request that reaches the middleware is counted once, with one of these
-values of `outcome`. A request whose body cannot be read, such as one over the
-server's body size limit, fails before its key is claimed and is not counted.
+Every request without a valid key, and every request that reaches the claim,
+is counted once, with one of these values of `outcome`. A request that fails
+in between is not counted, such as one whose body is over the server's size
+limit, or whose client goes while its body is read.
 
 | `outcome`     | The request                                                                    | Answered with                |
 | ------------- | ------------------------------------------------------------------------------ | ---------------------------- |
@@ -49,7 +50,7 @@ a retry runs the handler again, side effects included.
 | `outcome`             | The response                                                                   |
 | --------------------- | ------------------------------------------------------------------------------ |
 | `stored`              | was written to the store, and is replayed to a retry.                          |
-| `store_error`         | could not be written. The key stays claimed until `lockExpiry`.                |
+| `store_error`         | could not be written the first time. The key stays claimed until `lockExpiry`. |
 | `handler_failed`      | was not made: the handler failed or died.                                      |
 | `error_status`        | had a status of 400 or above.                                                  |
 | `unstorable`          | had a body that is a file or form data.                                        |
@@ -87,15 +88,16 @@ that time and run the handler a second time. See
 The store does not say whether a claim took a key over from an expired claim,
 so the takeover itself is not counted; this is the case that allows one. Nor
 does it say when it ignores the response of a claim that was taken over, so
-that response still counts as `stored`. When
-it is not zero, raise `lockExpiry` above the slowest handler.
+that response still counts as `stored`. A `stream_abandoned` response is
+always counted here too, since a stream is abandoned at `lockExpiry`. When it
+is not zero, raise `lockExpiry` above the slowest handler.
 
 ## Spans
 
 Each call to the store runs in a span of its own, named
 `IdempotencyStore.claim`, `IdempotencyStore.complete` or
 `IdempotencyStore.release`, as a child of the request's span. A failed call
-records its failure there.
+records its failure there, as the store reports it.
 
 The middleware also sets two attributes on the request's span, which
 Effect's HTTP server opens for each request:
@@ -105,14 +107,18 @@ Effect's HTTP server opens for each request:
 | `idempotency.outcome`  | The request's `outcome`, as in [Requests](#requests).                         |
 | `idempotency.response` | A `claimed` request's response `outcome`, when it is known before it is sent. |
 
-A streamed response's outcome is known after the request's span has ended,
-so it is only in the metric.
+A streamed response's outcome is known once the middleware has read the
+stream, which can be after the request's span has ended, so it is only in the
+metric.
 
 ## What is never recorded
 
 Every attribute takes one of the few values listed above, so the number of
 series is fixed, whatever the traffic. No key, scope, path, query string,
-header, cookie or body is an attribute of a metric or a span. A breakdown by
+header, cookie or body is an attribute of a metric or a span. A failed store
+call records its error on its span as the store reports it, as the
+middleware's log already does: a store of your own should not put a key in
+its errors. A breakdown by
 endpoint comes from the request's span, which carries the route.
 
 ## Exporting them
