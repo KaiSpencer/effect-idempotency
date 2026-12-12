@@ -149,13 +149,14 @@ describe("Fingerprint with extra headers", () => {
     names: ReadonlyArray<string>,
     headers: Record<string, string> = {},
     body = true,
+    salt: ReadonlyArray<string> = ["alice", "k1"],
   ) => {
     const incoming = request({ headers });
     return Effect.flatMap(
       body ? Effect.orDie(incoming.arrayBuffer) : Effect.succeed(undefined),
       (bytes) =>
         Effect.provide(
-          Fingerprint.make(incoming, bytes, names),
+          Fingerprint.make(incoming, bytes, { headers: names, salt }),
           Digest.layerWebCrypto,
         ),
     );
@@ -223,6 +224,32 @@ describe("Fingerprint with extra headers", () => {
       // `Headers` refuses characters past U+00FF, so these are Latin-1.
       expect(yield* withHeaders(["x-name"], { "x-name": "café" })).not.toBe(
         yield* withHeaders(["x-name"], { "x-name": "cafe" }),
+      );
+    }),
+  );
+
+  it.effect(
+    "hashes a value with the scope and key, so equal values differ across keys",
+    () =>
+      Effect.gen(function* () {
+        const headers = { "x-tenant": "acme" };
+        expect(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k1"]),
+        ).not.toBe(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k2"]),
+        );
+        expect(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k1"]),
+        ).not.toBe(
+          yield* withHeaders(["x-tenant"], headers, true, ["bob", "k1"]),
+        );
+      }),
+  );
+
+  it.effect("ignores the salt without extra headers", () =>
+    Effect.gen(function* () {
+      expect(yield* withHeaders([], {}, true, ["bob", "k9"])).toBe(
+        yield* fingerprint(),
       );
     }),
   );

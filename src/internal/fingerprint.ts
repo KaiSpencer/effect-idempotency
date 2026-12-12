@@ -57,15 +57,20 @@ const asciiBytes = (text: string): Uint8Array =>
  * part of it. Without, the request's {@link digestHeaders} are, and the body
  * is not read.
  *
- * `extraHeaders`, lower case, are header names whose values are part of it
- * too. Their values are hashed with their names, so the store never holds a
- * value as it was sent. Without any, the fingerprint is what it was before
- * the option existed, so keys stored by an earlier version still match.
+ * `extra.headers`, lower case, are header names whose values are part of it
+ * too. Their values are hashed with their names and `extra.salt`, the scope
+ * and key the fingerprint is compared under, so the store never holds a
+ * value as it was sent, and one table of hashes cannot be matched against
+ * every key. Without any header, the fingerprint is what it was before the
+ * option existed, so keys stored by an earlier version still match.
  */
 export const make = Effect.fnUntraced(function* (
   request: HttpServerRequest.HttpServerRequest,
   body: ArrayBuffer | undefined,
-  extraHeaders: ReadonlyArray<string> = [],
+  extra: {
+    readonly headers: ReadonlyArray<string>;
+    readonly salt: ReadonlyArray<string>;
+  } = { headers: [], salt: [] },
 ): Effect.fn.Return<Fingerprint, never, Digest.Digest> {
   const digest = yield* Digest.Digest;
   const target = `${request.method} ${pathAndQuery(request.originalUrl)}`;
@@ -82,16 +87,17 @@ export const make = Effect.fnUntraced(function* (
     );
     fingerprint = `${target} headers ${headers}`;
   }
-  if (extraHeaders.length === 0) return Fingerprint.make(fingerprint);
-  // Names and values in JSON, so that a missing header, an empty one, and a
-  // value that runs into the next are all told apart.
-  const extra = yield* digest.digestHex(
+  if (extra.headers.length === 0) return Fingerprint.make(fingerprint);
+  // The salt, names and values in JSON, so that a missing header, an empty
+  // one, and a value that runs into the next are all told apart.
+  const hash = yield* digest.digestHex(
     Digest.sha256,
     asciiBytes(
-      JSON.stringify(
-        extraHeaders.map((name) => [name, request.headers[name] ?? null]),
-      ),
+      JSON.stringify([
+        extra.salt,
+        extra.headers.map((name) => [name, request.headers[name] ?? null]),
+      ]),
     ),
   );
-  return Fingerprint.make(`${fingerprint} extra-headers ${extra}`);
+  return Fingerprint.make(`${fingerprint} extra-headers ${hash}`);
 });

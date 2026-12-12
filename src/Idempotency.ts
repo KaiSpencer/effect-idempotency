@@ -182,9 +182,9 @@ export class MaxStoredBytes extends Context.Service<
  *
  * Use it for a header that changes what the handler does, such as an API
  * version or a tenant. Names are compared without case. The values are
- * hashed with SHA-256 before they reach the store, so it never holds them as
- * they were sent; a value that can be guessed, such as a version number, can
- * still be found from its hash.
+ * hashed with SHA-256, with the request's scope and key, before they reach
+ * the store, so it never holds them as they were sent; a value that can be
+ * guessed, such as a version number, can still be found from its hash.
  *
  * An empty list adds none, and so clears a list the group gives.
  *
@@ -211,7 +211,10 @@ export class FingerprintHeaders extends Context.Service<
  * Some statuses are never stored, whatever the predicate says: 500 and above,
  * since a retry of a server error should run the handler again; 413, 415 and
  * 426, which `HttpApi` answers itself when it refuses a request before the
- * handler; and 408, 409, 425 and 429, which ask the client to retry.
+ * handler; and 408, 409, 425 and 429, which ask the client to retry. Nor is
+ * a response of 400 or above without a body, which cannot be told from the
+ * error response Effect sends when the request fails after the handler. A
+ * predicate that throws stores nothing, and the error is logged.
  *
  * ```ts
  * HttpApiEndpoint.post("transfer", "/transfers", {
@@ -357,8 +360,8 @@ export interface Options<Requires> {
  *
  * An endpoint or a group can change these settings with annotations: see
  * {@link Options}. The layer dies when an option cannot be used, such as a
- * duration that does not parse, and a request to an endpoint whose
- * annotations cannot be used dies too, before its key is read.
+ * duration that does not parse, and so does the layer of a group with an
+ * endpoint whose annotations cannot be used, so the server does not start.
  */
 export const layer = <Id, Requires>(
   service: Context.Service<
@@ -385,7 +388,9 @@ export const layer = <Id, Requires>(
 
       // `HttpApiBuilder` applies a middleware once per endpoint, when it
       // builds the routes, so the settings are decided once per endpoint and
-      // not once per request.
+      // not once per request. That is while the layer of the endpoint's group
+      // is built, so an annotation that cannot be used fails it, and the
+      // server does not start, rather than failing every request later.
       return service.of((httpEffect, { endpoint, group }) => {
         const resolved = EndpointOptions.resolve([
           fromAnnotations(endpoint.annotations),
@@ -393,10 +398,8 @@ export const layer = <Id, Requires>(
           defaults,
         ]);
         if (Result.isFailure(resolved)) {
-          return Effect.die(
-            new Error(
-              `effect-idempotency: the endpoint ${group.identifier}.${endpoint.name}: ${resolved.failure}`,
-            ),
+          throw new Error(
+            `effect-idempotency: the endpoint ${group.identifier}.${endpoint.identifier}: ${resolved.failure}`,
           );
         }
         const settings = resolved.success;
@@ -420,7 +423,10 @@ export const layer = <Id, Requires>(
             ? yield* Effect.orDie(request.arrayBuffer)
             : undefined;
           const fingerprint = yield* Effect.provideService(
-            Fingerprint.make(request, body, settings.fingerprintHeaders),
+            Fingerprint.make(request, body, {
+              headers: settings.fingerprintHeaders,
+              salt: [scope, key],
+            }),
             Digest.Digest,
             digest,
           );
@@ -542,11 +548,36 @@ export const layer = <Id, Requires>(
               // says so. `HttpApi` answers some request errors, such as an
               // unsupported content type, with a response and not with a
               // failure. With a retention of zero or less nothing is stored.
-              const kind: StoredResponse.Storable =
-                !settings.storeStatus(returned.status) ||
-                !Duration.isPositive(retention)
+              // A predicate that throws stores nothing: the handler has run,
+              // so its response is still sent and its key released.
+              const storeStatus = yield* Effect.catch(
+                Effect.try({
+                  try: () => settings.storeStatus(returned.status),
+                  catch: (cause) => cause,
+                }),
+                (cause) =>
+                  Effect.as(
+                    Effect.logError(
+                      "effect-idempotency: storeStatus threw, so the response is not stored",
+                      cause,
+                    ),
+                    false,
+                  ),
+              );
+              const storable: StoredResponse.Storable =
+                !storeStatus || !Duration.isPositive(retention)
                   ? { _tag: "None" }
                   : StoredResponse.storable(returned);
+              // An error response without a body cannot be told from one
+              // that Effect sends in its place when the request fails after
+              // the handler, which shares the same empty body, so it is not
+              // stored. See the pre-response handler above.
+              const kind: StoredResponse.Storable =
+                returned.status >= 400 &&
+                storable._tag === "Bytes" &&
+                storable.body === undefined
+                  ? { _tag: "None" }
+                  : storable;
               if (
                 kind._tag === "None" ||
                 (kind._tag === "Bytes" &&

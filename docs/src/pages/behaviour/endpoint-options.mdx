@@ -63,9 +63,9 @@ with the layer's option instead.
 
 The settings are decided once per endpoint, when the server builds its
 routes. A value that cannot be used, such as a duration that does not parse
-or a header name with a space, makes every request to that endpoint die
-before its key is read, with an error that names the endpoint and the
-setting. The same value given to the layer makes the layer fail to build.
+or a header name with a space, fails the layer of the endpoint's group, so the
+server does not start, with an error that names the endpoint and the setting.
+The same value given to `Idempotency.layer` makes that layer fail to build.
 
 ## An optional key
 
@@ -80,6 +80,10 @@ endpoint older clients call without one.
 
 A request without a key gets no protection: two of them run the handler
 twice. Only a request with a key is made safe to retry.
+
+An empty `Idempotency-Key:` header is a header, not a missing one, and is
+refused like any other invalid key. A client that has no key leaves the
+header out.
 
 Declare the header optional on the endpoint too, with `Schema.optional`:
 
@@ -128,7 +132,9 @@ endpoint where only concurrent duplicates must be stopped.
 
 Give a slow endpoint a longer `LockExpiry` than the rest, rather than raising
 it for all of them: it is also how long a key stays held when a process dies
-mid-request. See
+mid-request. A `LockExpiry` of zero, which the layer has always accepted,
+turns the protection off: a duplicate sent while the first request runs
+takes the key and runs the handler too. See
 [Disconnects and failures](/behaviour/failures#a-process-that-dies).
 
 ## Size limit
@@ -171,10 +177,13 @@ const create = HttpApiEndpoint.post("create", "/payments", {
 ```
 
 - **Names** are compared without case, and each must be a valid header name.
-- **The values are hashed**, with their names, with SHA-256 before they reach
-  the store, so the store never holds a value as it was sent. A hash is not
-  encryption: a value that can be guessed, such as a version number, can be
-  found from it. Do not list a header that carries a secret, such as
+- **The values are hashed** with SHA-256, together with their names and the
+  request's scope and key, before they reach the store, so the store never
+  holds a value as it was sent, and one table of hashes cannot be matched
+  against every key. A hash is not encryption: someone who can read the store
+  can still guess a value that has few possibilities, such as a version
+  number, one key at a time. Do not list a header that carries a secret, such
+  as
   `Authorization`; tell callers apart with the [scope](/behaviour/scope)
   instead.
 - **Without any**, the fingerprint is the same as before the option existed,
@@ -226,6 +235,15 @@ Some statuses are never stored, whatever the predicate says:
 | `500` and above            | The server failed. A retry should run the handler again.                               |
 | `413`, `415`, `426`        | `HttpApi` answers these itself when it refuses a request, before the handler runs.     |
 | `408`, `409`, `425`, `429` | They ask the client to retry, which a stored response would answer the same way again. |
+
+Nor is a response with a status of 400 or above and no body, such as
+`HttpServerResponse.empty({ status: 404 })`. When the request fails after the
+handler, for instance because the client left, Effect sends an error response
+in its place that shares the same empty body, so the two could not be told
+apart. Give such a response a body to store it.
+
+A predicate that throws stores nothing: the handler has already run, so its
+response is sent, the key is released, and the error is logged.
 
 A stored response with an error status is replayed like any other, with the
 `Idempotent-Replayed: true` header, and with any change the handler made to it

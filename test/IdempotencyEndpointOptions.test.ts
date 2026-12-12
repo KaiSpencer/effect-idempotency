@@ -12,13 +12,20 @@ import {
   Layer,
   Schema,
   type Scope,
+  Stream,
 } from "effect";
-import { HttpEffect, HttpServer, HttpServerResponse } from "effect/http";
+import {
+  HttpEffect,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import {
   HttpApi,
   HttpApiBuilder,
   HttpApiEndpoint,
   HttpApiGroup,
+  HttpApiMiddleware,
   HttpApiSchema,
   HttpApiTest,
   OpenApi,
@@ -41,7 +48,34 @@ const headers = Schema.Struct({
   "idempotency-key": Schema.optional(IdempotencyKey.FromHeader),
   "x-tenant": Schema.optional(Schema.String),
   "x-trace": Schema.optional(Schema.String),
+  "x-fail-after": Schema.optional(Schema.String),
 });
+
+class FailedAfter extends Schema.TaggedError<FailedAfter>()(
+  "FailedAfter",
+  {},
+  { httpApiStatus: 401 },
+) {}
+
+/**
+ * Runs outside the idempotency middleware, and with `x-fail-after` fails the
+ * request after the handler has succeeded, as a client that leaves does.
+ */
+class FailAfter extends HttpApiMiddleware.Service<FailAfter>()(
+  "test/FailAfter",
+  { error: FailedAfter },
+) {}
+
+const FailAfterLive = Layer.succeed(FailAfter, (httpEffect) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const response = yield* httpEffect;
+    if (request.headers["x-fail-after"] !== undefined) {
+      return yield* new FailedAfter();
+    }
+    return response;
+  }),
+);
 
 const Order = Schema.Struct({ n: Schema.Number });
 /** A refusal the handler answers as a success, with its own status. */
@@ -82,13 +116,22 @@ const Orders = HttpApiGroup.make("orders")
     refusal("refusedByDefault", 422),
     refusal("unavailable", 503).annotate(Idempotency.StoreStatus, () => true),
     refusal("tooMany", 429).annotate(Idempotency.StoreStatus, () => true),
-    post("misconfigured").annotate(Idempotency.FingerprintHeaders, [
-      "not a header",
-    ]),
+    refusal("gone", 404).annotate(
+      Idempotency.StoreStatus,
+      (status) => status < 500,
+    ),
+    refusal("fragile", 422).annotate(Idempotency.StoreStatus, () => {
+      throw new Error("the predicate is broken");
+    }),
+    refusal("streamed", 422).annotate(
+      Idempotency.StoreStatus,
+      (status) => status < 500,
+    ),
   )
   .annotate(Idempotency.Retention, "1 hour")
   .annotate(Idempotency.FingerprintHeaders, ["X-Tenant"])
-  .middleware(OrderIdempotency);
+  .middleware(OrderIdempotency)
+  .middleware(FailAfter);
 
 // A group without annotations: the layer's options apply.
 const Plain = HttpApiGroup.make("plain")
@@ -151,19 +194,34 @@ const handlers = Layer.mergeAll(
           );
           return { n, refused: true as const };
         });
-      return handlers
-        .handle("create", order)
-        .handle("quick", order)
-        .handle("optional", order)
-        .handle("ephemeral", order)
-        .handle("slow", order)
-        .handle("bodied", order)
-        .handle("empty", () => Effect.asVoid(run))
-        .handle("refused", refused)
-        .handle("refusedByDefault", refused)
-        .handle("unavailable", refused)
-        .handle("tooMany", refused)
-        .handle("misconfigured", order);
+      return (
+        handlers
+          .handle("create", order)
+          .handle("quick", order)
+          .handle("optional", order)
+          .handle("ephemeral", order)
+          .handle("slow", order)
+          .handle("bodied", order)
+          .handle("empty", () => Effect.asVoid(run))
+          .handle("refused", refused)
+          .handle("refusedByDefault", refused)
+          .handle("unavailable", refused)
+          .handle("tooMany", refused)
+          .handle("fragile", refused)
+          // A refusal without a body.
+          .handle("gone", () =>
+            Effect.as(run, HttpServerResponse.empty({ status: 404 })),
+          )
+          // A refusal whose body is a stream.
+          .handle("streamed", () =>
+            Effect.map(run, (n) =>
+              HttpServerResponse.stream(
+                Stream.encodeText(Stream.make("refused ", String(n))),
+                { status: 422, contentType: "text/plain" },
+              ),
+            ),
+          )
+      );
     }),
   ),
   HttpApiBuilder.group(
@@ -176,20 +234,27 @@ const handlers = Layer.mergeAll(
   ),
 );
 
-const environment = Layer.mergeAll(
-  handlers.pipe(
-    Layer.provideMerge(
-      Idempotency.layer(OrderIdempotency, {
-        scope: Effect.succeed("everyone"),
-        retention: "2 hours",
-        lockExpiry: "10 seconds",
-      }),
+const environmentWith = (options?: Omit<Idempotency.Options<never>, "scope">) =>
+  Layer.mergeAll(
+    handlers.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          Idempotency.layer(OrderIdempotency, {
+            scope: Effect.succeed("everyone"),
+            retention: "2 hours",
+            lockExpiry: "10 seconds",
+            ...options,
+          }),
+          FailAfterLive,
+        ),
+      ),
+      Layer.provide(IdempotencyStore.layerMemory),
+      Layer.provideMerge(Runs.layer),
     ),
-    Layer.provide(IdempotencyStore.layerMemory),
-    Layer.provideMerge(Runs.layer),
-  ),
-  HttpServer.layerServices,
-);
+    HttpServer.layerServices,
+  );
+
+const environment = environmentWith();
 
 const client = HttpApiTest.groups(Api, ["orders", "plain"]);
 type Client = Effect.Success<typeof client>;
@@ -201,6 +266,7 @@ const withKey = (options?: {
   key?: string | undefined;
   tenant?: string;
   trace?: string;
+  failAfter?: boolean;
 }): Headers => {
   const key = options !== undefined && "key" in options ? options.key : "k1";
   return {
@@ -209,17 +275,12 @@ const withKey = (options?: {
       : { "idempotency-key": IdempotencyKey.IdempotencyKey.make(key) }),
     ...(options?.tenant === undefined ? {} : { "x-tenant": options.tenant }),
     ...(options?.trace === undefined ? {} : { "x-trace": options.trace }),
+    ...(options?.failAfter === true ? { "x-fail-after": "1" } : {}),
   };
 };
 
 type OrderEndpoint =
-  | "create"
-  | "quick"
-  | "optional"
-  | "ephemeral"
-  | "slow"
-  | "bodied"
-  | "misconfigured";
+  "create" | "quick" | "optional" | "ephemeral" | "slow" | "bodied";
 
 /** Calls an endpoint that answers an `Order`, and returns its run number. */
 const call = (
@@ -243,11 +304,19 @@ const plain = (options?: Parameters<typeof withKey>[0]) =>
 
 /** The raw response of a refusal endpoint. */
 const refusalResponse = (
-  endpoint: "refused" | "refusedByDefault" | "unavailable" | "tooMany",
+  endpoint:
+    | "refused"
+    | "refusedByDefault"
+    | "unavailable"
+    | "tooMany"
+    | "gone"
+    | "fragile"
+    | "streamed",
+  options?: Parameters<typeof withKey>[0],
 ) =>
   Effect.flatMap(client, (api: Client) =>
     api.orders[endpoint]({
-      headers: withKey(),
+      headers: withKey(options),
       responseMode: "response-only",
     }),
   );
@@ -340,13 +409,6 @@ describe("Idempotency endpoint options: precedence", () => {
       yield* runs.resume;
       yield* Fiber.join(first);
       yield* Fiber.join(retry);
-    }));
-
-  test("dies on an endpoint whose annotation cannot be used, before the handler", () =>
-    Effect.gen(function* () {
-      const exit = yield* Effect.exit(call("misconfigured"));
-      expect(exit._tag).toBe("Failure");
-      expect(yield* count).toBe(0);
     }));
 });
 
@@ -469,6 +531,54 @@ describe("Idempotency endpoint options: stored statuses", () => {
         expect(yield* count).toBe(2);
       }));
   }
+
+  test("stores an allowed status with its changes when the request fails after the handler", () =>
+    Effect.gen(function* () {
+      const failed = yield* refusalResponse("refused", { failAfter: true });
+      expect(failed.status).toBe(401);
+
+      const replay = yield* refusalResponse("refused");
+      expect(replay.status).toBe(422);
+      expect(replay.headers[Idempotency.replayedHeader]).toBe("true");
+      expect(replay.headers["x-run"]).toBe("1");
+      expect(yield* count).toBe(1);
+    }));
+
+  test("does not store an error status without a body", () =>
+    Effect.gen(function* () {
+      expect((yield* refusalResponse("gone")).status).toBe(404);
+      const retry = yield* refusalResponse("gone");
+      expect(retry.status).toBe(404);
+      expect(retry.headers[Idempotency.replayedHeader]).toBeUndefined();
+      expect(yield* count).toBe(2);
+    }));
+
+  test("releases the key when the predicate throws, and sends the response", () =>
+    Effect.gen(function* () {
+      expect((yield* refusalResponse("fragile")).status).toBe(422);
+      // Not `409`: the key was released, not left to its lock expiry.
+      const retry = yield* refusalResponse("fragile");
+      expect(retry.status).toBe(422);
+      expect(retry.headers[Idempotency.replayedHeader]).toBeUndefined();
+      expect(yield* count).toBe(2);
+    }));
+
+  test("stores an allowed status whose body is a stream once it has ended", () =>
+    Effect.gen(function* () {
+      const first = yield* refusalResponse("streamed");
+      expect(first.status).toBe(422);
+      expect(yield* first.text).toBe("refused 1");
+
+      // The copy is stored once the middleware has read the stream to the
+      // end, which can be just after the client has.
+      const replay = yield* refusalResponse("streamed").pipe(
+        Effect.repeat({ while: (response) => response.status === 409 }),
+      );
+      expect(replay.status).toBe(422);
+      expect(replay.headers[Idempotency.replayedHeader]).toBe("true");
+      expect(yield* replay.text).toBe("refused 1");
+      expect(yield* count).toBe(1);
+    }));
 });
 
 describe("Idempotency endpoint options in OpenAPI", () => {
@@ -500,7 +610,38 @@ describe("Idempotency endpoint options in OpenAPI", () => {
 });
 
 describe("Idempotency layer options", () => {
-  it.effect("dies when an option cannot be used", () =>
+  const withLayer = (options: Omit<Idempotency.Options<never>, "scope">) =>
+    Effect.provide(environmentWith(options));
+
+  it.effect("passes requireKey to the endpoints that do not set it", () =>
+    Effect.gen(function* () {
+      expect(yield* plain({ key: undefined })).toBe(1);
+      expect(yield* plain({ key: undefined })).toBe(2);
+      // An endpoint's own annotation still wins.
+      expect(yield* call("quick", { key: undefined })).toBe(3);
+    }).pipe(withLayer({ requireKey: false })),
+  );
+
+  it.effect(
+    "passes fingerprintHeaders to the endpoints that do not set it",
+    () =>
+      Effect.gen(function* () {
+        yield* plain({ trace: "1" });
+        const error = yield* Effect.flip(plain({ trace: "2" }));
+        expect(error._tag).toBe("IdempotencyKeyMismatch");
+      }).pipe(withLayer({ fingerprintHeaders: ["x-trace"] })),
+  );
+
+  it.effect("passes storeStatus to the endpoints that do not set it", () =>
+    Effect.gen(function* () {
+      yield* refusalResponse("refusedByDefault");
+      const replay = yield* refusalResponse("refusedByDefault");
+      expect(replay.headers[Idempotency.replayedHeader]).toBe("true");
+      expect(yield* count).toBe(1);
+    }).pipe(withLayer({ storeStatus: (status) => status === 422 })),
+  );
+
+  it.effect("fails to build when an option cannot be used", () =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(
         Layer.build(
@@ -512,5 +653,43 @@ describe("Idempotency layer options", () => {
       );
       expect(exit._tag).toBe("Failure");
     }),
+  );
+});
+
+describe("Idempotency endpoint options that cannot be used", () => {
+  const Broken = HttpApiGroup.make("broken")
+    .add(
+      post("broken").annotate(Idempotency.FingerprintHeaders, ["not a header"]),
+    )
+    .middleware(OrderIdempotency);
+  const BrokenApi = HttpApi.make("broken").add(Broken);
+
+  it.effect(
+    "fail the server's start, naming the endpoint and the setting",
+    () =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          HttpApiTest.groups(BrokenApi, ["broken"]).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                HttpApiBuilder.group(BrokenApi, "broken", (handlers) =>
+                  handlers.handle("broken", () => Effect.succeed({ n: 0 })),
+                ).pipe(
+                  Layer.provideMerge(
+                    Idempotency.layer(OrderIdempotency, {
+                      scope: Effect.succeed("everyone"),
+                    }).pipe(Layer.provide(IdempotencyStore.layerMemory)),
+                  ),
+                ),
+                HttpServer.layerServices,
+              ),
+            ),
+          ),
+        );
+        expect(exit._tag).toBe("Failure");
+        expect(String(exit)).toContain(
+          "the endpoint broken.broken: fingerprintHeaders",
+        );
+      }),
   );
 });
