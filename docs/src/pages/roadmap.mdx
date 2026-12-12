@@ -21,7 +21,8 @@
   the next release.
 - Per-endpoint options: annotations that set, for one endpoint or a group, an
   optional key, the retention, the lock expiry, the size limit, headers in the
-  fingerprint and which statuses are stored. See
+  fingerprint, which statuses are stored, and whether the key of an unstored
+  response is kept. See
   [Per-endpoint options](/behaviour/endpoint-options).
 - A transactional mode, `Idempotency.layerTransactional`: the handler's
   writes and its stored response commit in one `SqlClient` transaction. See

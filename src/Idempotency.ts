@@ -234,10 +234,13 @@ export class FingerprintHeaders extends Context.Service<
  * error response Effect sends when the request fails after the handler. A
  * predicate that throws stores nothing, and the error is logged.
  *
+ * Give such a success a status the middleware's errors do not use, not 400,
+ * 409, 410 or 422, or a generated client decodes those errors as it.
+ *
  * ```ts
  * HttpApiEndpoint.post("transfer", "/transfers", {
  *   payload: Transfer,
- *   success: [Accepted, Rejected.pipe(HttpApiSchema.status(422))],
+ *   success: [Accepted, Declined.pipe(HttpApiSchema.status(402))],
  * })
  *   .middleware(TransferIdempotency)
  *   .annotate(Idempotency.StoreStatus, (status) => status < 500)
@@ -382,6 +385,8 @@ export interface Options<Requires> {
  * - A new key runs the handler. If it succeeds with a status below 400, the
  *   response is stored and sent. If it fails, dies, or answers 400 or above,
  *   the key is released and the next request with it runs the handler again.
+ *   That is by default: an endpoint's `StoreStatus` and `Retention` change
+ *   which responses are stored.
  * - A key used before with a different request fails with
  *   `IdempotencyKeyMismatch`.
  * - A key whose first request is still running fails with

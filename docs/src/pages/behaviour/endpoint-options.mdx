@@ -142,7 +142,7 @@ takes the key and runs the handler too. See
 
 `MaxStoredBytes` takes a `ByteSize.Input`: a number of bytes, or a string such
 as `"512 KiB"`. A response over it is sent but not stored, and its key is
-released. Zero stores only a response without a body, such as a `204`. See
+released, unless `UnstorableResponse` is `"retain"`. Zero stores only a response without a body, such as a `204`. See
 [Streams and uploads](/behaviour/streams#the-size-limit).
 
 ## Headers in the fingerprint
@@ -210,14 +210,14 @@ import { HttpApiEndpoint, HttpApiSchema } from "effect/http-api";
 import { Idempotency, IdempotencyKey } from "effect-idempotency";
 import { Payment, PaymentIdempotency } from "./Api.ts";
 // ---cut---
-const Rejected = Schema.Struct({ reason: Schema.String }).pipe(
-  HttpApiSchema.status(422),
+const Declined = Schema.Struct({ reason: Schema.String }).pipe(
+  HttpApiSchema.status(402),
 );
 
 const create = HttpApiEndpoint.post("create", "/payments", {
   headers: Schema.Struct({ "idempotency-key": IdempotencyKey.FromHeader }),
   payload: Schema.Struct({ amount: Schema.Number }),
-  success: [Payment, Rejected],
+  success: [Payment, Declined],
 })
   .middleware(PaymentIdempotency)
   .annotate(Idempotency.StoreStatus, (status) => status < 500);
@@ -228,6 +228,11 @@ its own status, as above, or an `HttpServerResponse` the handler returns. An
 error the handler **fails** with, such as a `Schema.TaggedError` with an
 `httpApiStatus`, is turned into a response by `HttpApi` outside the
 middleware, so it always releases the key and a retry runs the handler again.
+
+Give such a success a status the middleware's own errors do not use: not
+`400`, `409`, `410` or `422`. A generated client decodes a response by its
+status, and a success schema takes that status over the error's, so it would
+read `IdempotencyKeyMismatch`, say, as your success and fail to decode it.
 
 Some statuses are never stored, whatever the predicate says:
 

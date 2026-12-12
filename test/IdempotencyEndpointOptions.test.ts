@@ -34,6 +34,7 @@ import {
 import { TestClock } from "effect/testing";
 import {
   Idempotency,
+  IdempotencyClient,
   IdempotencyKey,
   IdempotencyMetrics,
   IdempotencyStore,
@@ -136,6 +137,15 @@ const Orders = HttpApiGroup.make("orders")
       Idempotency.StoreStatus,
       (status) => status < 500,
     ),
+    // A success stored only when it is a refusal, which this one never is.
+    post("onlyRefusals").annotate(
+      Idempotency.StoreStatus,
+      (status) => status === 402,
+    ),
+    // A streamed success over a size limit of one byte, whose key is kept.
+    refusal("streamedRetained", 200)
+      .annotate(Idempotency.MaxStoredBytes, 1)
+      .annotate(Idempotency.UnstorableResponse, "retain"),
   )
   .annotate(Idempotency.Retention, "1 hour")
   .annotate(Idempotency.FingerprintHeaders, ["X-Tenant"])
@@ -147,7 +157,18 @@ const Plain = HttpApiGroup.make("plain")
   .add(post("plain"))
   .middleware(OrderIdempotency);
 
-const Api = HttpApi.make("endpoint-options").add(Orders).add(Plain);
+// A group that keeps the key of a response it cannot store, with an endpoint
+// that releases it instead. Neither stores a body.
+const Kept = HttpApiGroup.make("kept")
+  .add(
+    post("kept"),
+    post("released").annotate(Idempotency.UnstorableResponse, "release"),
+  )
+  .annotate(Idempotency.MaxStoredBytes, 0)
+  .annotate(Idempotency.UnstorableResponse, "retain")
+  .middleware(OrderIdempotency);
+
+const Api = HttpApi.make("endpoint-options").add(Orders).add(Plain).add(Kept);
 
 /** Counts the handler's runs, and can hold them open. */
 class Runs extends Context.Service<
@@ -222,6 +243,15 @@ const handlers = Layer.mergeAll(
           .handle("gone", () =>
             Effect.as(run, HttpServerResponse.empty({ status: 404 })),
           )
+          .handle("onlyRefusals", order)
+          .handle("streamedRetained", () =>
+            Effect.map(run, (n) =>
+              HttpServerResponse.stream(
+                Stream.encodeText(Stream.make("receipt ", String(n))),
+                { contentType: "text/plain" },
+              ),
+            ),
+          )
           // A refusal whose body is a stream.
           .handle("streamed", () =>
             Effect.map(run, (n) =>
@@ -240,6 +270,15 @@ const handlers = Layer.mergeAll(
     Effect.fnUntraced(function* (handlers) {
       const { run } = yield* Runs;
       return handlers.handle("plain", () => Effect.map(run, (n) => ({ n })));
+    }),
+  ),
+  HttpApiBuilder.group(
+    Api,
+    "kept",
+    Effect.fnUntraced(function* (handlers) {
+      const { run } = yield* Runs;
+      const order = () => Effect.map(run, (n) => ({ n }));
+      return handlers.handle("kept", order).handle("released", order);
     }),
   ),
 );
@@ -266,7 +305,7 @@ const environmentWith = (options?: Omit<Idempotency.Options<never>, "scope">) =>
 
 const environment = environmentWith();
 
-const client = HttpApiTest.groups(Api, ["orders", "plain"]);
+const client = HttpApiTest.groups(Api, ["orders", "plain", "kept"]);
 type Client = Effect.Success<typeof client>;
 
 type Headers = typeof headers.Type;
@@ -296,7 +335,8 @@ type OrderEndpoint =
   | "ephemeral"
   | "slow"
   | "bodied"
-  | "retained";
+  | "retained"
+  | "onlyRefusals";
 
 /** Calls an endpoint that answers an `Order`, and returns its run number. */
 const call = (
@@ -327,7 +367,8 @@ const refusalResponse = (
     | "tooMany"
     | "gone"
     | "fragile"
-    | "streamed",
+    | "streamed"
+    | "streamedRetained",
   options?: Parameters<typeof withKey>[0],
 ) =>
   Effect.flatMap(client, (api: Client) =>
@@ -787,4 +828,151 @@ describe("Idempotency endpoint options in the metrics", () => {
         1,
       );
     }));
+});
+
+describe("Idempotency endpoint options with unstorable responses, combined", () => {
+  const kept = (endpoint: "kept" | "released") =>
+    Effect.flatMap(client, (api: Client) =>
+      Effect.map(
+        api.kept[endpoint]({ headers: withKey({ key: endpoint }) }),
+        (order) => order.n,
+      ),
+    );
+
+  test("takes UnstorableResponse from the group, and lets an endpoint replace it", () =>
+    Effect.gen(function* () {
+      expect(yield* kept("kept")).toBe(1);
+      expect((yield* Effect.flip(kept("kept")))._tag).toBe(
+        "IdempotencyKeyResponseUnavailable",
+      );
+      expect(yield* kept("released")).toBe(2);
+      expect(yield* kept("released")).toBe(3);
+    }));
+
+  it.effect("lets an endpoint release what the layer would retain", () =>
+    Effect.gen(function* () {
+      expect(yield* kept("released")).toBe(1);
+      expect(yield* kept("released")).toBe(2);
+    }).pipe(Effect.provide(environmentWith({ unstorableResponse: "retain" }))),
+  );
+
+  it.effect(
+    "releases under a retention of zero, even over the limit and under retain",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* call("ephemeral")).toBe(1);
+        expect(yield* call("ephemeral")).toBe(2);
+        expect(
+          Number(
+            (yield* Metric.value(
+              IdempotencyMetrics.responses.pipe(
+                Metric.withAttributes({ outcome: "not_stored" }),
+              ),
+            )).count,
+          ),
+        ).toBe(2);
+      }).pipe(
+        Effect.provide(
+          environmentWith({ unstorableResponse: "retain", maxStoredBytes: 0 }),
+        ),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+      ),
+  );
+
+  test("keeps the key of a streamed response over the endpoint's limit", () =>
+    Effect.gen(function* () {
+      const first = yield* refusalResponse("streamedRetained");
+      expect(yield* first.text).toBe("receipt 1");
+      const retry = yield* refusalResponse("streamedRetained").pipe(
+        Effect.repeat({ while: (response) => response.status === 409 }),
+      );
+      expect(retry.status).toBe(410);
+      expect(yield* count).toBe(1);
+    }));
+});
+
+describe("Idempotency endpoint options in the metrics, combined", () => {
+  const value = (
+    metric: typeof IdempotencyMetrics.requests,
+    outcome?: string,
+  ) =>
+    Effect.map(
+      Metric.value(
+        outcome === undefined
+          ? metric
+          : metric.pipe(Metric.withAttributes({ outcome })),
+      ),
+      (state) => Number(state.count),
+    );
+
+  const test = <A, E>(
+    label: string,
+    self: () => Effect.Effect<
+      A,
+      E,
+      Layer.Success<typeof environment> | TestServices | Scope.Scope
+    >,
+  ): void => {
+    it.effect(label, () =>
+      Effect.suspend(self).pipe(
+        Effect.provide(environment),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+      ),
+    );
+  };
+
+  test("counts a success the endpoint's StoreStatus refuses as not stored", () =>
+    Effect.gen(function* () {
+      expect(yield* call("onlyRefusals")).toBe(1);
+      expect(yield* call("onlyRefusals")).toBe(2);
+      expect(yield* value(IdempotencyMetrics.responses, "not_stored")).toBe(2);
+    }));
+
+  test("counts an expired lock against the endpoint's lock expiry, not the layer's", () =>
+    Effect.gen(function* () {
+      const runs = yield* Runs;
+      yield* holdRuns;
+      // Thirty seconds: past the layer's ten, within the endpoint's minute.
+      const slow = yield* Effect.forkChild(call("slow"));
+      yield* runs.held;
+      yield* TestClock.adjust("30 seconds");
+      yield* runs.resume;
+      yield* Fiber.join(slow);
+      expect(yield* value(IdempotencyMetrics.lockExpired)).toBe(0);
+
+      yield* runs.hold;
+      const create = yield* Effect.forkChild(call("create", { key: "k2" }));
+      yield* runs.held;
+      yield* TestClock.adjust("30 seconds");
+      yield* runs.resume;
+      yield* Fiber.join(create);
+      expect(yield* value(IdempotencyMetrics.lockExpired)).toBe(1);
+    }));
+});
+
+describe("IdempotencyClient on an endpoint with an optional key", () => {
+  it.effect("sends the operation's key, which the endpoint replays", () =>
+    Effect.gen(function* () {
+      expect(yield* call("optional")).toBe(1);
+      const api = yield* HttpApiTest.groups(Api, [
+        "orders",
+        "plain",
+        "kept",
+      ]).pipe(Effect.provide(IdempotencyClient.layer(OrderIdempotency)));
+      const sent: Array<string> = [];
+      const n = yield* IdempotencyClient.run(
+        (key) => {
+          sent.push(key);
+          return Effect.map(
+            api.orders.optional({ headers: { "idempotency-key": key } }),
+            (order) => order.n,
+          );
+        },
+        { key: IdempotencyKey.IdempotencyKey.make("k1") },
+      );
+      expect(sent).toEqual(["k1"]);
+      expect(n).toBe(1);
+      expect(yield* count).toBe(1);
+    }).pipe(Effect.provide(environment)),
+  );
 });
