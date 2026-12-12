@@ -89,6 +89,9 @@ middleware class.
 
 For each request the middleware reads the key and claims it in the store.
 [How a request is answered](/behaviour/requests) lists every outcome.
+It counts each outcome in the metrics of
+[`IdempotencyMetrics`](/reference/idempotency-metrics), and times and traces
+each store call. See [Metrics and tracing](/behaviour/observability).
 
 ## Options
 

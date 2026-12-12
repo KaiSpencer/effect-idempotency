@@ -38,7 +38,7 @@ export interface Options {
   /** Gets the body once the stream has ended, if it is within `maxBytes`. */
   readonly onEnd: (body: Uint8Array) => Effect.Effect<void>;
   /** Runs when the stream fails, is stopped, or goes over `maxBytes`. */
-  readonly onDiscard: Effect.Effect<void>;
+  readonly onDiscard: (reason: DiscardReason) => Effect.Effect<void>;
   /**
    * The scope the stream's resources live in. It is closed after `onEnd` or
    * `onDiscard`, with how the reading ended.
@@ -50,6 +50,12 @@ export interface Options {
    */
   readonly abandonAfter: Effect.Effect<void>;
 }
+
+/**
+ * Why a stream was not kept: it failed or was interrupted, it went over
+ * `maxBytes`, or nobody read it and `abandonAfter` ended.
+ */
+export type DiscardReason = "failed" | "overLimit" | "abandoned";
 
 export interface StreamedResponse {
   /** The response to send: the same, with its body read from the copy. */
@@ -113,15 +119,17 @@ export const make = Effect.fnUntraced(function* (
     if (Exit.isFailure(exit))
       return Effect.andThen(
         Queue.failCause(queue, exit.cause),
-        options.onDiscard,
+        options.onDiscard("failed"),
       );
-    // The stream was stopped. The queue is already shut down.
-    if (!exit.value) return options.onDiscard;
     const kept = chunks;
+    // The stream was stopped. The queue is already shut down. Once the stream
+    // is over `maxBytes`, it is stopped for that as soon as nobody reads it.
+    if (!exit.value)
+      return options.onDiscard(kept === undefined ? "overLimit" : "abandoned");
     return Effect.andThen(
       Queue.end(queue),
       kept === undefined
-        ? options.onDiscard
+        ? options.onDiscard("overLimit")
         : options.onEnd(concat(kept, size)),
     );
   };
