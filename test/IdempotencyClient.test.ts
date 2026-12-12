@@ -241,3 +241,27 @@ describe("IdempotencyClient", () => {
       expect(yield* charges).toBe(0);
     }));
 });
+
+describe('IdempotencyClient with unstorableResponse: "retain"', () => {
+  // A payment is larger than 16 bytes, so its response is not stored, and
+  // the key is kept: a retry is answered 410.
+  const retaining = Layer.mergeAll(
+    Payments.layerWith({
+      unstorableResponse: "retain",
+      maxStoredBytes: 16,
+    }).pipe(Layer.provide(IdempotencyStore.layerMemory)),
+    HttpServer.layerServices,
+  );
+
+  it.effect("does not retry a response that is unavailable", () =>
+    Effect.gen(function* () {
+      const key = IdempotencyKey.IdempotencyKey.make("order-1042");
+      yield* pay(5, [], { key });
+      const keys: Array<IdempotencyKey.IdempotencyKey> = [];
+      const error = yield* Effect.flip(pay(5, keys, { key }));
+      expect(error._tag).toBe("IdempotencyKeyResponseUnavailable");
+      expect(keys).toHaveLength(1);
+      expect(yield* charges).toBe(1);
+    }).pipe(Effect.provide(retaining)),
+  );
+});

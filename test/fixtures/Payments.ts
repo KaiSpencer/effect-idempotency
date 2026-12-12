@@ -339,7 +339,7 @@ const AuthenticationLive = Layer.succeed(Authentication, (httpEffect) =>
 export const layerWith = (
   options?: Pick<
     Idempotency.Options<CurrentUser>,
-    "retention" | "lockExpiry" | "maxStoredBytes"
+    "retention" | "lockExpiry" | "maxStoredBytes" | "unstorableResponse"
   >,
 ) =>
   Layer.mergeAll(PaymentsHandlers, ControlHandlers).pipe(

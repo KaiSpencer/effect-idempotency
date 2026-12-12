@@ -8,10 +8,17 @@
 - Streamed responses, stream and multipart payloads, a size limit for stored
   responses, and `Idempotency.FingerprintBody` to leave a body out of the
   fingerprint. See [Streams and uploads](/behaviour/streams).
+- Metrics and spans for replays, conflicts, stored and unstored responses,
+  store calls and expired locks, `IdempotencyMetrics`. See
+  [Metrics and tracing](/behaviour/observability).
+- `unstorableResponse: "retain"`, to keep the key of a success whose response
+  is not stored. See
+  [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 - The client, `IdempotencyClient.run` and `IdempotencyClient.layer`: one key
-  per operation, kept across retries, which retry a `409` or a lost answer
-  with backoff, and only on a protected endpoint with a body that can be sent
-  again. See [Retrying from a client](/client). Merged, in the next release.
+  per operation, kept across retries, which retry `IdempotencyKeyInProgress`
+  or a lost answer with backoff, and only on a protected endpoint with a body
+  that can be sent again. See [Retrying from a client](/client). Merged, in
+  the next release.
 
 The package is in development, on `0.x`: a breaking change is a minor version.
 Releases are listed in the

@@ -163,10 +163,11 @@ const isReplayable = (request: HttpClientRequest.HttpClientRequest): boolean =>
  *
  * A failed attempt is retried, on `options.schedule`, when all of these hold:
  *
- * - It failed with `IdempotencyKeyInProgress`, or with an `HttpClientError`
- *   whose reason is a `TransportError`: the connection failed or timed out,
- *   and the server may have run the request without the answer arriving.
- * - Its request went through the client half of an idempotency middleware,
+ * - It failed with `IdempotencyKeyInProgress`, or with the `HttpClientError`
+ *   of the protected request itself, whose reason is a `TransportError`: the
+ *   connection failed or timed out, and the server may have run the request
+ *   without the answer arriving.
+ * - That request went through the client half of an idempotency middleware,
  *   provided with {@link layer}, so the endpoint is one the server protects.
  * - The request carried the operation's key.
  * - Its body is the same bytes each time: it is empty, or bytes such as
@@ -179,7 +180,9 @@ const isReplayable = (request: HttpClientRequest.HttpClientRequest): boolean =>
  * codes and other `HttpClientError`s alike. When the retries run out, the
  * last failure is returned.
  *
- * Make one call per `run`. Two calls in one `run` share its key, which the
+ * Make one call per `run`, and nothing else. A retry runs all of `call`
+ * again, so another request in it, before the protected one or beside it, is
+ * sent again too. Two protected calls in one `run` share its key, which the
  * server answers with `IdempotencyKeyMismatch` for the second.
  */
 export const run: <A, E, R>(
@@ -212,8 +215,9 @@ export const run: <A, E, R>(
  *
  * Inside {@link run}, it records how a protected request failed, with the
  * request it sent, which is how `run` knows a failure came from a protected
- * endpoint, with its key and a body it can send again. An endpoint that does not declare the
- * `Idempotency-Key` header gets the operation's key from it. Outside `run`,
+ * endpoint, with its key and a body it can send again. An endpoint that does
+ * not declare the `Idempotency-Key` header gets the operation's key from it.
+ * Outside `run`,
  * it lets the request through as it is: it never makes a key, because a key
  * made per request is a new key on every retry.
  *

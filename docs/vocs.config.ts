@@ -98,6 +98,7 @@ export default defineConfig({
         { text: "Streams and uploads", link: "/behaviour/streams" },
         { text: "Disconnects and failures", link: "/behaviour/failures" },
         { text: "Limits", link: "/behaviour/limits" },
+        { text: "Metrics and tracing", link: "/behaviour/observability" },
       ],
     },
     {
@@ -118,6 +119,7 @@ export default defineConfig({
         { text: "IdempotencyClient", link: "/reference/idempotency-client" },
         { text: "IdempotencyKey", link: "/reference/idempotency-key" },
         { text: "IdempotencyStore", link: "/reference/idempotency-store" },
+        { text: "IdempotencyMetrics", link: "/reference/idempotency-metrics" },
         { text: "IdempotencyError", link: "/reference/idempotency-error" },
       ],
     },

@@ -88,17 +88,18 @@ hold:
 
 Every other failure is returned as it is, on the first attempt:
 
-| Failure                                                         | Retried            |
-| --------------------------------------------------------------- | ------------------ |
-| `IdempotencyKeyInProgress`, `409`                               | Yes                |
-| `TransportError`, a timeout included                            | Yes                |
-| `IdempotencyKeyMismatch`, `422`                                 | No: send a new key |
-| `IdempotencyKeyMissing` or `IdempotencyKeyInvalid`, `400`       | No                 |
-| Any other status, a `409` or `422` of the endpoint's own too    | No                 |
-| An endpoint's declared errors                                   | No                 |
-| A response that does not decode                                 | No                 |
-| A stream or form data body                                      | No                 |
-| An endpoint without the middleware, or a client without `layer` | No                 |
+| Failure                                                         | Retried                                               |
+| --------------------------------------------------------------- | ----------------------------------------------------- |
+| `IdempotencyKeyInProgress`, `409`                               | Yes                                                   |
+| `TransportError`, a timeout included                            | Yes                                                   |
+| `IdempotencyKeyMismatch`, `422`                                 | No: send a new key                                    |
+| `IdempotencyKeyResponseUnavailable`, `410`                      | No: the operation succeeded, but its response is gone |
+| `IdempotencyKeyMissing` or `IdempotencyKeyInvalid`, `400`       | No                                                    |
+| Any other status, a `409` or `422` of the endpoint's own too    | No                                                    |
+| An endpoint's declared errors                                   | No                                                    |
+| A response that does not decode                                 | No                                                    |
+| A stream or form data body                                      | No                                                    |
+| An endpoint without the middleware, or a client without `layer` | No                                                    |
 
 A handler that fails releases its key on the server, so the next request
 with the key runs it again. `run` leaves that decision to the caller: a
@@ -201,9 +202,11 @@ outside the call, so that each attempt sends the same bytes.
 
 ## Limits
 
-- **One call per `run`.** Every call inside `run` gets its key. A second
-  request with the same key and a different body is answered
-  `IdempotencyKeyMismatch`.
+- **One call per `run`, and nothing else.** A retry runs all of the function
+  given to `run` again, so any other request in it, before the protected one
+  or beside it, is sent again too. Make other requests outside `run`. A
+  second protected request in it gets the same key and, with a different
+  body, is answered `IdempotencyKeyMismatch`.
 - **Only typed clients.** `run` sees a request through the client half of the
   middleware, which only `HttpApiClient` runs. A plain `HttpClient` call can
   still send the key `run` gives it, but is not retried.

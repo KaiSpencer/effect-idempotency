@@ -38,7 +38,7 @@ the next release. Version 0.1.0 has the rest: on it, send the key by hand as
 
 ### Declare the middleware in the API
 
-`Idempotency.Service` declares a middleware class with the four
+`Idempotency.Service` declares a middleware class with the five
 [idempotency errors](/errors) already on it. Add it to the endpoints that must
 not run twice, and declare the header with `IdempotencyKey.FromHeader`.
 

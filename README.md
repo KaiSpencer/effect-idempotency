@@ -98,6 +98,10 @@ what is retried and what is not.
 - **The size limit**, `maxStoredBytes`, is 1 MiB by default. A larger
   response is sent whole but not stored, and its key is released, so a retry
   runs the handler again.
+- **Keeping the key instead**: with `unstorableResponse: "retain"`, a request
+  that succeeded with a response too large to store, or with a file or form
+  data body, keeps its key for the retention. A retry gets `410` and the
+  handler does not run again.
 
 [Streams and uploads](https://effect-idempotency.vercel.app/behaviour/streams)
 has the details.
@@ -111,6 +115,9 @@ has the details.
   a process goes away.
 - [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
   or SQLite, or a store of your own.
+- [Metrics and tracing](https://effect-idempotency.vercel.app/behaviour/observability):
+  replays, conflicts, unstored responses and store latency, as Effect metrics
+  and spans.
 - [Retrying from a client](https://effect-idempotency.vercel.app/client): one
   key per operation, and which failures are retried.
 - [Reference](https://effect-idempotency.vercel.app/reference/idempotency):
@@ -149,6 +156,13 @@ request. Send a new key for a new request.
 
 `409`, `IdempotencyKeyInProgress`. The first request with this key is still
 running. Retry after a short wait. `IdempotencyClient.run` does.
+
+### Idempotency key response unavailable
+
+`410`, `IdempotencyKeyResponseUnavailable`. The first request with this key
+succeeded, but its response was not stored, so it cannot be sent again, and
+the handler does not run again. Only a middleware with
+`unstorableResponse: "retain"` answers it. Do not retry with this key.
 
 ## Development
 
