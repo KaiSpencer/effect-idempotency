@@ -89,7 +89,11 @@ export const unstorableScenarios = (
         // The first chunk, already over the limit, is sent, and the charge
         // has started.
         yield* chargesReach(1);
-        // Interrupting the read aborts it, which closes the connection.
+        // Interrupting the read aborts it, which closes the connection. The
+        // receipt is short enough to fit the middleware's queue, so this does
+        // not show that the server saw the client go; that a stream nobody
+        // reads is read on past the limit is shown in
+        // `test/internal/streamedResponse.test.ts`.
         yield* Fiber.interrupt(first);
         yield* Effect.sleep("20 millis");
         expect((yield* receipt(5)).status).toBe(409);

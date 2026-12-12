@@ -61,6 +61,9 @@ so that it can store the response, but it stops, and releases the key, when:
 Under `unstorableResponse: "retain"`, going over `maxStoredBytes` does not
 stop it: the middleware reads on, keeping nothing of what it reads, until the
 stream ends, which keeps the key, or `lockExpiry` passes, which releases it.
+Until then the stream holds a fiber and whatever the handler opened for it,
+such as a database cursor, though no client reads it. Keep `lockExpiry` short
+for an endpoint that streams large responses.
 
 So a stream that never ends, such as a feed of events, is not read for ever
 after its client has gone. While the client is still connected, a stream runs

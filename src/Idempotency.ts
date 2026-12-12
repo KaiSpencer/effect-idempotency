@@ -189,7 +189,13 @@ export interface Options<Requires> {
    *   response. A retry fails with `IdempotencyKeyResponseUnavailable`, and
    *   the handler does not run again. A streamed response is read to the end
    *   first, as one within the limit is, and the key is kept only if the
-   *   stream ends: one that fails, or is given up, is released.
+   *   stream ends: one that fails, or is given up, is released. A stream
+   *   whose client has gone is then read on past the limit, until it ends or
+   *   `lockExpiry` passes, holding what the handler opened for it.
+   *
+   * A file or form data body is sent after the middleware returns, so a
+   * failure while it is sent is not seen: its key is kept as soon as the
+   * handler returns it.
    */
   readonly unstorableResponse?: "release" | "retain" | undefined;
 }

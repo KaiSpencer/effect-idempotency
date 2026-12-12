@@ -6,7 +6,7 @@
  * Under `"release"`, the default, `Idempotency.test.ts` covers it: the key is
  * released and a retry runs the handler again.
  */
-import { Effect, Fiber, Layer, Schema, type Scope } from "effect";
+import { Duration, Effect, Fiber, Layer, Schema, type Scope } from "effect";
 import { HttpServer, HttpServerResponse } from "effect/http";
 import {
   HttpApi,
@@ -189,31 +189,47 @@ describe('Idempotency unstorableResponse: "retain"', () => {
       );
       expect(yield* charges).toBe(2);
     }));
+});
 
-  // The handler of the first request outlives its lock, and a retry takes the
-  // key. The first request's record must not land on the retry's claim.
-  test(
-    "keeps the record of the claim that holds the key",
-    () =>
-      Effect.gen(function* () {
+describe('Idempotency unstorableResponse: "retain" with a stale claim', () => {
+  // The handler of the first request outlives its lock, and another request
+  // takes the key, then ends without a response, which frees it. The first
+  // request's record must not land on the key it no longer holds.
+  it.effect("records nothing for a claim another request took over", () =>
+    Effect.gen(function* () {
+      const service = yield* memoryStore.make;
+      yield* Effect.gen(function* () {
         const ledger = yield* Payments.Ledger;
         yield* holdCharges;
         const first = yield* Effect.forkChild(create(5));
         yield* ledger.held;
         yield* TestClock.adjust("10 seconds");
-        yield* ledger.hold;
-        const retry = yield* Effect.forkChild(create(5));
-        yield* ledger.held;
-        expect(yield* charges).toBe(2);
 
-        // Both finish. The retry voided the first claim, which records nothing.
+        const successor = yield* service.claim({
+          scope: "alice",
+          key: IdempotencyKey.IdempotencyKey.make("k1"),
+          fingerprint: IdempotencyStore.Fingerprint.make("other"),
+          lockExpiry: Duration.minutes(5),
+        });
+        if (successor._tag !== "Claimed")
+          return yield* Effect.die(new Error("The key was not taken over"));
+
         yield* ledger.resume;
         expect((yield* Fiber.join(first)).id).toBe("pay_1");
-        expect((yield* Fiber.join(retry)).id).toBe("pay_2");
-        expect(yield* tag(create(5))).toBe("IdempotencyKeyResponseUnavailable");
-        expect(yield* charges).toBe(2);
-      }),
-    { ...retain, lockExpiry: "10 seconds" },
+        yield* service.release(successor.claim);
+
+        // Had the stale record landed, the release would have left it, and
+        // this would be answered 422 for the successor's fingerprint.
+        expect((yield* create(5)).id).toBe("pay_2");
+      }).pipe(
+        Effect.provide(
+          environment(
+            { ...retain, lockExpiry: "10 seconds" },
+            Layer.succeed(IdempotencyStore.IdempotencyStore, service),
+          ),
+        ),
+      );
+    }),
   );
 });
 
@@ -269,6 +285,40 @@ describe("Idempotency unstorableResponse across deployments", () => {
         ).toEqual(["IdempotencyKeyResponseUnavailable", 0]);
       }),
   );
+
+  // What a reader that does not know `notStored` finds in the record: the
+  // problem a retry is answered with, as the middleware itself sends it.
+  it.effect("keeps the 410 problem as the rest of the record", () =>
+    Effect.gen(function* () {
+      const service = yield* memoryStore.make;
+      yield* Effect.provide(
+        create(5),
+        environment(
+          retain,
+          Layer.succeed(IdempotencyStore.IdempotencyStore, service),
+        ),
+      );
+      const found = yield* service.claim({
+        scope: "alice",
+        key: IdempotencyKey.IdempotencyKey.make("k1"),
+        fingerprint: IdempotencyStore.Fingerprint.make("any"),
+        lockExpiry: Duration.minutes(5),
+      });
+      if (found._tag !== "Completed")
+        return yield* Effect.die(new Error("The key was not kept"));
+      const { notStored, ...earlier } = found.response;
+      expect(notStored).toEqual({ status: 200, reason: "TooLarge" });
+      expect(earlier.status).toBe(410);
+      expect(earlier.headers["content-type"]).toBe("application/problem+json");
+      expect(earlier.cookies).toEqual([]);
+      expect(JSON.parse(new TextDecoder().decode(earlier.body))).toEqual({
+        type: "https://github.com/KaiSpencer/effect-idempotency#idempotency-key-response-unavailable",
+        status: 410,
+        title:
+          "The request with this Idempotency-Key succeeded, but its response was not stored.",
+      });
+    }),
+  );
 });
 
 /**
@@ -288,6 +338,14 @@ const StatementsApi = HttpApi.make("statements").add(
         }),
         success: Schema.String.pipe(HttpApiSchema.asText()),
       }),
+      // Answers 503 as a response, not as a failure, as `HttpApi` answers
+      // some request errors.
+      HttpApiEndpoint.post("busy", "/statements/busy", {
+        headers: Schema.Struct({
+          "idempotency-key": IdempotencyKey.FromHeader,
+        }),
+        success: Schema.String.pipe(HttpApiSchema.asText()),
+      }),
     )
     .middleware(StatementIdempotency),
 );
@@ -295,13 +353,19 @@ const StatementsApi = HttpApi.make("statements").add(
 const statements = (unstorableResponse: "release" | "retain") => {
   let printed = 0;
   const handlers = HttpApiBuilder.group(StatementsApi, "statements", (h) =>
-    h.handle("print", () =>
-      Effect.sync(() =>
-        HttpServerResponse.raw(`statement ${++printed}`, {
-          contentType: "text/plain",
-        }),
+    h
+      .handle("print", () =>
+        Effect.sync(() =>
+          HttpServerResponse.raw(`statement ${++printed}`, {
+            contentType: "text/plain",
+          }),
+        ),
+      )
+      .handle("busy", () =>
+        Effect.sync(() =>
+          HttpServerResponse.text(`busy ${++printed}`, { status: 503 }),
+        ),
       ),
-    ),
   );
   return {
     printed: () => printed,
@@ -328,6 +392,14 @@ const print = Effect.flatMap(
     }),
 );
 
+const busy = Effect.flatMap(
+  HttpApiTest.groups(StatementsApi, ["statements"]),
+  (api) =>
+    api.statements.busy({
+      headers: { "idempotency-key": IdempotencyKey.IdempotencyKey.make("k2") },
+    }),
+);
+
 describe("Idempotency unstorableResponse with a body that is never stored", () => {
   it.effect("releases its key by default", () => {
     const { layer, printed } = statements("release");
@@ -344,6 +416,15 @@ describe("Idempotency unstorableResponse with a body that is never stored", () =
       expect(yield* print).toBe("statement 1");
       expect(yield* tag(print)).toBe("IdempotencyKeyResponseUnavailable");
       expect(printed()).toBe(1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect('still releases the key of a 400 or above under "retain"', () => {
+    const { layer, printed } = statements("retain");
+    return Effect.gen(function* () {
+      expect((yield* Effect.exit(busy))._tag).toBe("Failure");
+      expect((yield* Effect.exit(busy))._tag).toBe("Failure");
+      expect(printed()).toBe(2);
     }).pipe(Effect.provide(layer));
   });
 });

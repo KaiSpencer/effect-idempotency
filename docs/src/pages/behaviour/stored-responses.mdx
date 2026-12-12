@@ -85,7 +85,7 @@ a typed error in a generated client, and the handler does not run.
 
 - **What is kept** is that the request succeeded, the status of its response,
   and why the response was not stored, for `retention`, counted from when the
-  handler finished. After that the key is new.
+  handler finished, or its streamed response ended. After that the key is new.
 - **The checks come first**: a different request with the key is answered
   `422`, and a retry sent while the first request runs `409`, as for any key.
 - **Only a success is kept**. A handler that fails or dies, or answers `400`
@@ -95,6 +95,13 @@ a typed error in a generated client, and the handler does not run.
   A stream that fails, or that nobody reads past `lockExpiry`, did not finish:
   its key is released. See
   [A stream nobody reads](/behaviour/streams#a-stream-nobody-reads).
+- **A file or form data body** is sent by the server after the middleware has
+  returned, so the middleware cannot see it fail. Its key is kept as soon as
+  the handler returns it: a body that fails part way through, such as a file
+  that cannot be read, still leaves the key kept, and a retry is answered
+  `410`. Use `"retain"` only where such a body is not expected to fail, or
+  stream it with `HttpServerResponse.stream`, whose failure the middleware
+  does see.
 - **A store that fails** to keep the record is logged, and the key stays
   claimed until `lockExpiry`, as for a response that cannot be stored.
 
