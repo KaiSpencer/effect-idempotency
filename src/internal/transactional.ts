@@ -98,12 +98,22 @@ export const make = Effect.fnUntraced(function* (
             ),
           });
         }
-        const owned = yield* Effect.orDie(
-          completeOwned(
-            claim,
-            StoredResponse.make(response, kind.body),
-            retention,
+        // On PostgreSQL, a statement of the handler that failed aborts the
+        // transaction, even when the handler went on, and this write is the
+        // first to find out.
+        const owned = yield* completeOwned(
+          claim,
+          StoredResponse.make(response, kind.body),
+          retention,
+        ).pipe(
+          Effect.mapError(
+            (error) =>
+              new Error(
+                "effect-idempotency: Idempotency.layerTransactional could not store the response in the handler's transaction, so it was rolled back. On PostgreSQL, a statement that failed aborts the transaction even when the handler recovers from it: run such a statement in a nested sql.withTransaction, which makes it a savepoint.",
+                { cause: error },
+              ),
           ),
+          Effect.orDie,
         );
         if (!owned) {
           yield* Effect.logWarning(

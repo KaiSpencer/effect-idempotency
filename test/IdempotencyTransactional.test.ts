@@ -74,6 +74,8 @@ const Outcome = Schema.Literals([
   "breakStore",
   // Breaks a deferred constraint, so that the commit fails.
   "failCommit",
+  // Recovers from a statement that fails, which it runs in a savepoint.
+  "recover",
 ]);
 
 const Order = Schema.Struct({ id: Schema.String });
@@ -162,6 +164,12 @@ const OrdersLive = HttpApiBuilder.group(
             break;
           case "breakStore":
             yield* sql`ALTER TABLE ${sql(sqlStore.defaultTable)} RENAME TO moved`;
+            break;
+          case "recover":
+            yield* sql`INSERT INTO products (id) VALUES ('p')`;
+            yield* sql
+              .withTransaction(sql`INSERT INTO products (id) VALUES ('p')`)
+              .pipe(Effect.catchTag("SqlError", () => Effect.void));
             break;
           case "failCommit":
             yield* sql`INSERT INTO lines (product_id) VALUES ('no such product')`;
@@ -406,6 +414,14 @@ for (const backend of backends) {
 
         yield* dies("failCommit");
         expect(yield* runs).toBe(2);
+      }));
+
+    test("commits a handler that recovers from a failed statement in a savepoint", () =>
+      Effect.gen(function* () {
+        const first = yield* create("recover");
+        expect(first.status).toBe(200);
+        expect(yield* orders).toEqual(["order-1"]);
+        expect(yield* keys).toEqual([{ key: "k1", stored: true }]);
       }));
 
     test("stores a change made to the response after the commit", () =>

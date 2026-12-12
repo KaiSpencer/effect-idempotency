@@ -534,8 +534,9 @@ export interface TransactionalOptions<Requires>
  *
  * - The key is claimed before the transaction begins, and the claim commits
  *   on its own, so that another request with the key gets
- *   `IdempotencyKeyInProgress` while the handler runs. On a database with one
- *   connection, as SQLite, that request waits for the transaction instead.
+ *   `IdempotencyKeyInProgress` while the handler runs. On a client with one
+ *   connection, as Effect's SQLite clients, that request waits for the
+ *   transaction instead.
  * - A handler that fails, dies or answers 400 or above has its writes rolled
  *   back, and the key is released.
  * - The response is stored before the transaction commits, and only if the
@@ -551,6 +552,11 @@ export interface TransactionalOptions<Requires>
  *
  * What the handler does outside the database, such as calling another API or
  * sending an email, is not undone by a rollback, and runs again on a retry.
+ * On PostgreSQL a statement that fails aborts the transaction, even when the
+ * handler recovers from it: run such a statement in a nested
+ * `sql.withTransaction`. A finalizer of the handler's scope runs after the
+ * transaction has ended, and cannot use it: use `sql.afterCommit` for SQL
+ * that follows the commit.
  *
  * ```ts
  * const PaymentIdempotencyLive = Idempotency.layerTransactional(
