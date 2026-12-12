@@ -53,11 +53,13 @@ import {
   IdempotencyKeyResponseUnavailable,
 } from "./IdempotencyError.ts";
 import * as IdempotencyKey from "./IdempotencyKey.ts";
+import type * as IdempotencyMetrics from "./IdempotencyMetrics.ts";
 import { IdempotencyStore } from "./IdempotencyStore.ts";
 import * as BufferedRequest from "./internal/bufferedRequest.ts";
 import * as Fingerprint from "./internal/fingerprint.ts";
 import * as StoredResponse from "./internal/storedResponse.ts";
 import * as StreamedResponse from "./internal/streamedResponse.ts";
+import * as Telemetry from "./internal/telemetry.ts";
 
 /** The errors every idempotency middleware declares. */
 export const errors = [
@@ -83,6 +85,16 @@ const isChanged = (
   response !== returned &&
   response.status === returned.status &&
   response.body === returned.body;
+
+/** The response outcome of a stream the middleware did not keep. */
+const discarded: Record<
+  StreamedResponse.DiscardReason,
+  IdempotencyMetrics.ResponseOutcome
+> = {
+  failed: "stream_failed",
+  overLimit: "over_limit",
+  abandoned: "stream_abandoned",
+};
 
 /** The header a replayed response carries, with the value `true`. */
 export const replayedHeader = "idempotent-replayed";
@@ -238,6 +250,9 @@ export interface Options<Requires> {
  * If the store fails to claim the key, the request dies and the handler does
  * not run. If it fails to store a response, the response is still sent and
  * the key stays claimed until `lockExpiry`.
+ *
+ * Each request is counted in the metrics of `IdempotencyMetrics`, and each
+ * store call is timed there and traced in a span of its own.
  */
 export const layer = <Id, Requires>(
   service: Context.Service<
@@ -249,7 +264,7 @@ export const layer = <Id, Requires>(
   Layer.effect(
     service,
     Effect.gen(function* () {
-      const store = yield* IdempotencyStore;
+      const store = Telemetry.instrumentStore(yield* IdempotencyStore);
       const digest = yield* Digest.Digest;
       const retention = Duration.fromInputUnsafe(
         options.retention ?? "24 hours",
@@ -257,6 +272,7 @@ export const layer = <Id, Requires>(
       const lockExpiry = Duration.fromInputUnsafe(
         options.lockExpiry ?? "5 minutes",
       );
+      const lockExpiryMillis = Duration.toMillis(lockExpiry);
       const maxStoredBytes = ByteSize.toNumberUnsafe(
         options.maxStoredBytes === undefined
           ? ByteSize.mebibytes(1)
@@ -281,9 +297,15 @@ export const layer = <Id, Requires>(
         Effect.fnUntraced(function* (httpEffect, { endpoint, group }) {
           const request = yield* HttpServerRequest.HttpServerRequest;
           const header = request.headers[IdempotencyKey.headerName];
-          if (header === undefined) return yield* new IdempotencyKeyMissing();
+          if (header === undefined) {
+            yield* Telemetry.request("missing_key");
+            return yield* new IdempotencyKeyMissing();
+          }
           const key = IdempotencyKey.parse(header);
-          if (key === undefined) return yield* new IdempotencyKeyInvalid();
+          if (key === undefined) {
+            yield* Telemetry.request("invalid_key");
+            return yield* new IdempotencyKeyInvalid();
+          }
 
           const scope = yield* options.scope;
           // A body over `HttpIncomingMessage.MaxBodySize` fails to read, and
@@ -312,25 +334,51 @@ export const layer = <Id, Requires>(
           // part way, and its retry would run the side effect a second time.
           return yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const result = yield* Effect.orDie(
-                store.claim({ scope, key, fingerprint, lockExpiry }),
-              );
+              const result = yield* store
+                .claim({ scope, key, fingerprint, lockExpiry })
+                .pipe(
+                  Effect.tapCause(() => Telemetry.request("store_error")),
+                  Effect.orDie,
+                );
               if (result._tag !== "Claimed") {
-                if (result.fingerprint !== fingerprint)
+                if (result.fingerprint !== fingerprint) {
+                  yield* Telemetry.request("mismatch");
                   return yield* new IdempotencyKeyMismatch();
-                if (result._tag === "InProgress")
+                }
+                if (result._tag === "InProgress") {
+                  yield* Telemetry.request("in_progress");
                   return yield* new IdempotencyKeyInProgress();
+                }
                 // Answered whatever this middleware's own option, so a key
                 // kept under `"retain"` stays kept for its retention.
-                if (result.response.notStored !== undefined)
+                if (result.response.notStored !== undefined) {
+                  yield* Telemetry.request("unavailable");
                   return yield* new IdempotencyKeyResponseUnavailable();
+                }
+                yield* Telemetry.request("replayed");
                 return HttpServerResponse.setHeader(
                   StoredResponse.toResponse(result.response),
                   replayedHeader,
                   "true",
                 );
               }
+              yield* Telemetry.request("claimed");
               const claimedAt = yield* Clock.currentTimeMillis;
+
+              // Counts what became of the response, once: a response that is
+              // stored again when it changes is not counted again.
+              let settled = false;
+              const settle = (outcome: IdempotencyMetrics.ResponseOutcome) =>
+                Effect.suspend(() => {
+                  if (settled) return Effect.void;
+                  settled = true;
+                  return Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                    Telemetry.response(
+                      outcome,
+                      now - claimedAt >= lockExpiryMillis,
+                    ),
+                  );
+                });
 
               const release = Effect.catchCause(
                 store.release(result.claim),
@@ -403,6 +451,7 @@ export const layer = <Id, Requires>(
               );
               if (Exit.isFailure(exit)) {
                 yield* release;
+                yield* settle("handler_failed");
                 return yield* Effect.failCause(exit.cause);
               }
               const returned = exit.value;
@@ -412,6 +461,7 @@ export const layer = <Id, Requires>(
               // and not with a failure.
               if (returned.status >= 400) {
                 yield* release;
+                yield* settle("error_status");
                 return returned;
               }
 
@@ -419,8 +469,13 @@ export const layer = <Id, Requires>(
               // or kept with a record that it completed, without the response.
               const unstored = (reason: "TooLarge" | "Unsupported") =>
                 unavailable === undefined
-                  ? release
-                  : Effect.catchCause(
+                  ? Effect.andThen(
+                      release,
+                      settle(
+                        reason === "TooLarge" ? "over_limit" : "unstorable",
+                      ),
+                    )
+                  : Effect.matchCauseEffect(
                       store.complete(
                         result.claim,
                         {
@@ -429,11 +484,22 @@ export const layer = <Id, Requires>(
                         },
                         retention,
                       ),
-                      (cause) =>
-                        Effect.logError(
-                          "effect-idempotency: could not store that the request completed",
-                          cause,
-                        ),
+                      {
+                        onSuccess: () =>
+                          settle(
+                            reason === "TooLarge"
+                              ? "over_limit_retained"
+                              : "unstorable_retained",
+                          ),
+                        onFailure: (cause) =>
+                          Effect.andThen(
+                            Effect.logError(
+                              "effect-idempotency: could not store that the request completed",
+                              cause,
+                            ),
+                            settle("store_error"),
+                          ),
+                      },
                     );
               const kind = StoredResponse.storable(returned);
               if (kind._tag === "None") {
@@ -468,7 +534,7 @@ export const layer = <Id, Requires>(
                 Effect.suspend(() =>
                   latest.body === undefined
                     ? Effect.void
-                    : Effect.catchCause(
+                    : Effect.matchCauseEffect(
                         store.complete(
                           result.claim,
                           StoredResponse.make(
@@ -477,11 +543,17 @@ export const layer = <Id, Requires>(
                           ),
                           retention,
                         ),
-                        (cause) =>
-                          Effect.logError(
-                            "effect-idempotency: could not store the response",
-                            cause,
-                          ),
+                        {
+                          onSuccess: () => settle("stored"),
+                          onFailure: (cause) =>
+                            Effect.andThen(
+                              Effect.logError(
+                                "effect-idempotency: could not store the response",
+                                cause,
+                              ),
+                              settle("store_error"),
+                            ),
+                        },
                       ),
                 ),
               );
@@ -515,7 +587,8 @@ export const layer = <Id, Requires>(
                         unavailable === undefined
                           ? undefined
                           : unstored("TooLarge"),
-                      onDiscard: release,
+                      onDiscard: (reason) =>
+                        Effect.andThen(release, settle(discarded[reason])),
                       scope: streamScope,
                       // Past the lock expiry another request may hold the key,
                       // so a stream nobody reads is not read for longer.

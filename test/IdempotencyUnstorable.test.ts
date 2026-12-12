@@ -6,7 +6,15 @@
  * Under `"release"`, the default, `Idempotency.test.ts` covers it: the key is
  * released and a retry runs the handler again.
  */
-import { Duration, Effect, Fiber, Layer, Schema, type Scope } from "effect";
+import {
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  Metric,
+  Schema,
+  type Scope,
+} from "effect";
 import { HttpServer, HttpServerResponse } from "effect/http";
 import {
   HttpApi,
@@ -22,6 +30,7 @@ import {
   Idempotency,
   IdempotencyError,
   IdempotencyKey,
+  IdempotencyMetrics,
   IdempotencyStore,
 } from "../src/index.ts";
 import * as memoryStore from "../src/internal/memoryStore.ts";
@@ -450,5 +459,111 @@ describe("IdempotencyKeyResponseUnavailable in OpenAPI", () => {
       ).toEqual(["application/problem+json"]);
       expect(paths["/control/hold"]?.post?.responses["410"]).toBeUndefined();
     },
+  );
+});
+
+describe('Idempotency unstorableResponse: "retain" in IdempotencyMetrics', () => {
+  /** The count of one series of a counter. */
+  const count = (metric: typeof IdempotencyMetrics.requests, outcome: string) =>
+    Effect.map(
+      Metric.value(metric.pipe(Metric.withAttributes({ outcome }))),
+      (state) => state.count,
+    );
+  const counts = Effect.all({
+    retained: count(IdempotencyMetrics.responses, "over_limit_retained"),
+    released: count(IdempotencyMetrics.responses, "over_limit"),
+    storeError: count(IdempotencyMetrics.responses, "store_error"),
+    unavailable: count(IdempotencyMetrics.requests, "unavailable"),
+    claimed: count(IdempotencyMetrics.requests, "claimed"),
+  });
+  /** A test with metrics of its own, around the whole environment. */
+  const measured = <A, E>(
+    label: string,
+    self: () => Effect.Effect<
+      A,
+      E,
+      Layer.Success<ReturnType<typeof environment>> | TestServices | Scope.Scope
+    >,
+    options: Options = retain,
+    store?: Layer.Layer<IdempotencyStore.IdempotencyStore>,
+  ): void => {
+    it.effect(label, () =>
+      Effect.suspend(self).pipe(
+        Effect.provide(environment(options, store)),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+      ),
+    );
+  };
+
+  measured("counts a kept key once, and each retry it answers", () =>
+    Effect.gen(function* () {
+      yield* create(5);
+      yield* Effect.flip(create(5));
+      yield* Effect.flip(create(5));
+      expect(yield* counts).toEqual({
+        retained: 1,
+        released: 0,
+        storeError: 0,
+        unavailable: 2,
+        claimed: 1,
+      });
+    }),
+  );
+
+  measured("counts a streamed response it kept once the stream has ended", () =>
+    Effect.gen(function* () {
+      yield* receipt(5);
+      yield* Effect.flip(onceSettled(receipt(5)));
+      expect(yield* counts).toEqual({
+        retained: 1,
+        released: 0,
+        storeError: 0,
+        unavailable: 1,
+        claimed: 1,
+      });
+    }),
+  );
+
+  measured(
+    "counts a released key as before without the option",
+    () =>
+      Effect.gen(function* () {
+        yield* create(5);
+        yield* create(5);
+        expect(yield* counts).toEqual({
+          retained: 0,
+          released: 2,
+          storeError: 0,
+          unavailable: 0,
+          claimed: 2,
+        });
+      }),
+    { maxStoredBytes: 16 },
+  );
+
+  measured(
+    "counts a record the store fails to write as a store error",
+    () =>
+      Effect.gen(function* () {
+        yield* create(5);
+        expect(yield* counts).toEqual({
+          retained: 0,
+          released: 0,
+          storeError: 1,
+          unavailable: 0,
+          claimed: 1,
+        });
+      }),
+    retain,
+    Layer.effect(
+      IdempotencyStore.IdempotencyStore,
+      Effect.map(memoryStore.make, (store) => ({
+        ...store,
+        complete: () =>
+          Effect.fail(
+            new IdempotencyStore.IdempotencyStoreError({ cause: "down" }),
+          ),
+      })),
+    ),
   );
 });

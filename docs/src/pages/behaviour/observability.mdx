@@ -1,0 +1,168 @@
+# Metrics and tracing [How often keys replay, conflict or fail to store, and how long the store takes]
+
+The middleware records Effect metrics and spans as it works. There is nothing
+to turn on: they reach whatever exporter the application already runs. Each
+request adds a few counter updates and a span per store call, the same kind
+of work Effect's HTTP server and SQL client already do for it.
+
+## What is recorded
+
+| Metric                              | Kind    | Attributes             | Counts                                                     |
+| ----------------------------------- | ------- | ---------------------- | ---------------------------------------------------------- |
+| `effect_idempotency_requests`       | Counter | `outcome`              | Each request, by what the middleware did with it.          |
+| `effect_idempotency_responses`      | Counter | `outcome`              | Each response of a handler that ran, by whether it stored. |
+| `effect_idempotency_store_duration` | Timer   | `operation`, `outcome` | Each call to the store, in milliseconds.                   |
+| `effect_idempotency_lock_expired`   | Counter | None                   | Each request that held its key longer than `lockExpiry`.   |
+
+The handles are exported from
+[`IdempotencyMetrics`](/reference/idempotency-metrics), so a test or a
+dashboard of your own reads them by name.
+
+### Requests
+
+Every request that reaches the middleware is counted once, with one of these
+values of `outcome`. A request whose body cannot be read, such as one over the
+server's body size limit, fails before its key is claimed and is not counted.
+
+| `outcome`     | The request                                                                    | Answered with                |
+| ------------- | ------------------------------------------------------------------------------ | ---------------------------- |
+| `claimed`     | had a new key, so the handler ran.                                             | The handler's response       |
+| `replayed`    | was a retry of a request whose response is stored.                             | The stored response          |
+| `in_progress` | was a retry while the first request was still running.                         | `409`                        |
+| `mismatch`    | reused a key with another request.                                             | `422`                        |
+| `unavailable` | was a retry of a success whose response was not stored, kept under `"retain"`. | `410`                        |
+| `missing_key` | had no `Idempotency-Key` header.                                               | `400`                        |
+| `invalid_key` | had a header that is not a valid key.                                          | `400`                        |
+| `store_error` | could not be claimed, because the store failed.                                | The request dies, as a `500` |
+
+The replay rate is `replayed` over the total. A rising `in_progress` means
+clients retry before their first request has finished; a rising `mismatch`
+means a client reuses keys, which is a bug in that client.
+
+### Responses
+
+Every `claimed` request is counted once more, when the middleware is done with
+its response, with one of these values of `outcome`. Only `stored`, the two
+`_retained` outcomes and `store_error` keep the key: the others release it, so
+a retry runs the handler again, side effects included.
+
+| `outcome`             | The response                                                                   |
+| --------------------- | ------------------------------------------------------------------------------ |
+| `stored`              | was written to the store, and is replayed to a retry.                          |
+| `store_error`         | could not be written. The key stays claimed until `lockExpiry`.                |
+| `handler_failed`      | was not made: the handler failed or died.                                      |
+| `error_status`        | had a status of 400 or above.                                                  |
+| `unstorable`          | had a body that is a file or form data.                                        |
+| `over_limit`          | had a body over `maxStoredBytes`, streamed or not.                             |
+| `unstorable_retained` | as `unstorable`, under `unstorableResponse: "retain"`: the key is kept.        |
+| `over_limit_retained` | as `over_limit`, under `unstorableResponse: "retain"`: the key is kept.        |
+| `stream_failed`       | was a stream that failed, or that was interrupted when the layer was released. |
+| `stream_abandoned`    | was a stream its client had left, still running when `lockExpiry` had passed.  |
+
+A streamed response is counted when the middleware has read it to the end,
+which can be after the client has. See [Streams and uploads](/behaviour/streams).
+
+`over_limit` and `stream_abandoned` are the outcomes to watch: each is a
+response a retry cannot get, so the retry runs the handler again. Raise
+`maxStoredBytes`, or `lockExpiry`, if they are not zero, or set
+`unstorableResponse: "retain"`, which counts the first as
+`over_limit_retained` and answers its retries `410`, counted `unavailable`. See
+[Limits](/behaviour/limits).
+
+### Store calls
+
+Each call to the store is timed, whatever the store, by `operation`
+(`claim`, `complete` or `release`) and `outcome` (`success` or `failure`).
+The count of a `failure` series is the number of failures, so it is the one
+to alert on: a failed `claim` is a request that died.
+
+### Locks that expired
+
+`effect_idempotency_lock_expired` counts the requests that held their key
+longer than `lockExpiry`, measured when the middleware stores or releases
+their response. Another request with the same key may have taken it over in
+that time and run the handler a second time. See
+[A process that dies](/behaviour/failures#a-process-that-dies).
+
+The store does not say whether a claim took a key over from an expired claim,
+so the takeover itself is not counted; this is the case that allows one. Nor
+does it say when it ignores the response of a claim that was taken over, so
+that response still counts as `stored`. When
+it is not zero, raise `lockExpiry` above the slowest handler.
+
+## Spans
+
+Each call to the store runs in a span of its own, named
+`IdempotencyStore.claim`, `IdempotencyStore.complete` or
+`IdempotencyStore.release`, as a child of the request's span. A failed call
+records its failure there.
+
+The middleware also sets two attributes on the request's span, which
+Effect's HTTP server opens for each request:
+
+| Attribute              | Value                                                                         |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `idempotency.outcome`  | The request's `outcome`, as in [Requests](#requests).                         |
+| `idempotency.response` | A `claimed` request's response `outcome`, when it is known before it is sent. |
+
+A streamed response's outcome is known after the request's span has ended,
+so it is only in the metric.
+
+## What is never recorded
+
+Every attribute takes one of the few values listed above, so the number of
+series is fixed, whatever the traffic. No key, scope, path, query string,
+header, cookie or body is an attribute of a metric or a span. A breakdown by
+endpoint comes from the request's span, which carries the route.
+
+## Exporting them
+
+Provide an exporter once for the whole application. With OTLP:
+
+```ts twoslash
+import { Layer } from "effect";
+import { FetchHttpClient } from "effect/http";
+import {
+  OtlpMetrics,
+  OtlpSerialization,
+  OtlpTracer,
+} from "effect/observability";
+
+const ObservabilityLive = Layer.mergeAll(
+  OtlpMetrics.layer({ url: "http://localhost:4318/v1/metrics" }),
+  OtlpTracer.layer({ url: "http://localhost:4318/v1/traces" }),
+).pipe(
+  Layer.provide(OtlpSerialization.layerJson),
+  Layer.provide(FetchHttpClient.layer),
+);
+```
+
+Or serve the metrics for Prometheus to scrape, at `/metrics` on the
+application's own router:
+
+```ts twoslash
+import { PrometheusMetrics } from "effect/observability";
+
+const MetricsRoute = PrometheusMetrics.layerHttp();
+```
+
+## Reading them in a test
+
+`Metric.value` reads one series. `Metric.withAttributes` picks it:
+
+```ts twoslash
+import { Effect, Metric } from "effect";
+import { IdempotencyMetrics } from "effect-idempotency";
+
+const replays = Effect.map(
+  Metric.value(
+    IdempotencyMetrics.requests.pipe(
+      Metric.withAttributes({ outcome: "replayed" }),
+    ),
+  ),
+  (state) => state.count,
+);
+```
+
+Give each test a registry of its own, so counts do not carry over from one to
+the next: `Effect.provideService(Metric.MetricRegistry, new Map())`.

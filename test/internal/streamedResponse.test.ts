@@ -9,7 +9,7 @@ const decoder = new TextDecoder();
 
 /**
  * Starts reading `stream` as the body of a response, and reports how it
- * ended: with the body it kept, or discarded.
+ * ended: with the body it kept, or discarded and why.
  */
 const start = Effect.fnUntraced(function* (
   stream: Stream.Stream<Uint8Array, unknown>,
@@ -40,7 +40,8 @@ const start = Effect.fnUntraced(function* (
     onTooLarge: options?.tooLarge
       ? Effect.asVoid(Deferred.succeed(outcome, "too large"))
       : undefined,
-    onDiscard: Effect.asVoid(Deferred.succeed(outcome, "discarded")),
+    onDiscard: (reason) =>
+      Effect.asVoid(Deferred.succeed(outcome, `discarded: ${reason}`)),
     abandonAfter: Effect.sleep("1 minute"),
     scope,
   });
@@ -144,7 +145,7 @@ describe("StreamedResponse", () => {
       Effect.gen(function* () {
         const streamed = yield* start(Stream.fail("the ledger is down"));
         yield* streamed.detach;
-        expect(yield* streamed.outcome).toBe("discarded");
+        expect(yield* streamed.outcome).toBe("discarded: failed");
         expect(yield* streamed.closed).toEqual(Exit.fail("the ledger is down"));
       }),
   );
@@ -184,7 +185,7 @@ describe("StreamedResponse", () => {
       const client = yield* Effect.exit(read(streamed.body));
 
       expect(client).toEqual(Exit.fail("the ledger is down"));
-      expect(yield* streamed.outcome).toBe("discarded");
+      expect(yield* streamed.outcome).toBe("discarded: failed");
     }),
   );
 
@@ -194,7 +195,7 @@ describe("StreamedResponse", () => {
         maxBytes: 10,
       });
       expect(yield* read(streamed.body)).toBe("0123456789abc");
-      expect(yield* streamed.outcome).toBe("discarded");
+      expect(yield* streamed.outcome).toBe("discarded: overLimit");
     }),
   );
 
@@ -214,7 +215,7 @@ describe("StreamedResponse", () => {
         const streamed = yield* start(stream, { maxBytes: 10 });
         yield* streamed.detach;
 
-        expect(yield* streamed.outcome).toBe("discarded");
+        expect(yield* streamed.outcome).toBe("discarded: overLimit");
         const pulled = counter.pulled;
         yield* settle;
         expect(counter.pulled).toBe(pulled);
@@ -231,7 +232,7 @@ describe("StreamedResponse", () => {
       yield* TestClock.adjust("59 seconds");
       expect(yield* streamed.isDone).toBe(false);
       yield* TestClock.adjust("1 second");
-      expect(yield* streamed.outcome).toBe("discarded");
+      expect(yield* streamed.outcome).toBe("discarded: abandoned");
       expect(Exit.hasInterrupts(yield* streamed.closed)).toBe(true);
     }),
   );
@@ -305,7 +306,7 @@ describe("StreamedResponse", () => {
           { maxBytes: 10, tooLarge: true },
         );
         expect((yield* Effect.exit(read(streamed.body)))._tag).toBe("Failure");
-        expect(yield* streamed.outcome).toBe("discarded");
+        expect(yield* streamed.outcome).toBe("discarded: failed");
       }),
     );
 
@@ -327,7 +328,7 @@ describe("StreamedResponse", () => {
           expect(yield* streamed.isDone).toBe(false);
 
           yield* TestClock.adjust("1 minute");
-          expect(yield* streamed.outcome).toBe("discarded");
+          expect(yield* streamed.outcome).toBe("discarded: abandoned");
           expect(Exit.hasInterrupts(yield* streamed.closed)).toBe(true);
         }),
     );
@@ -340,7 +341,7 @@ describe("StreamedResponse", () => {
       const streamed = yield* start(Stream.never, { fibers });
 
       yield* Scope.close(scope, Exit.void);
-      expect(yield* streamed.outcome).toBe("discarded");
+      expect(yield* streamed.outcome).toBe("discarded: failed");
     }),
   );
 });

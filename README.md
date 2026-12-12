@@ -93,6 +93,9 @@ has the details.
   a process goes away.
 - [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
   or SQLite, or a store of your own.
+- [Metrics and tracing](https://effect-idempotency.vercel.app/behaviour/observability):
+  replays, conflicts, unstored responses and store latency, as Effect metrics
+  and spans.
 - [Reference](https://effect-idempotency.vercel.app/reference/idempotency):
   every export.
 - [Roadmap](https://effect-idempotency.vercel.app/roadmap): what comes next.
