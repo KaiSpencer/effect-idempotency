@@ -16,7 +16,9 @@
  *
  * Every attribute takes one of a few fixed values, listed below, so the
  * number of series is fixed too. No key, scope, path, query string, header,
- * cookie or body is ever an attribute, or an attribute of a span.
+ * cookie or body is ever an attribute, of a metric or of a span. A store
+ * call that fails records its failure on its span as the store reports it,
+ * as the middleware's log does.
  *
  * @module
  */
@@ -66,7 +68,9 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
  *   another request has taken over since, and says nothing, so such a
  *   response is counted here too, and in {@link lockExpired}.
  * - `store_error`: the store failed to write it. The key stays claimed until
- *   `lockExpiry`.
+ *   `lockExpiry`. The first write counts: if it fails and the write made
+ *   when the handler's changes reach the response succeeds, the response is
+ *   stored but counted here.
  * - `handler_failed`: the handler failed or died.
  * - `error_status`: the handler answered with a status of 400 or above.
  * - `unstorable`: the body was a file or form data.
@@ -111,11 +115,18 @@ export const storeOperations: ReadonlyArray<StoreOperation> = [
 /** Whether a store call succeeded, in the `outcome` attribute. */
 export type StoreOutcome = "success" | "failure";
 
+/** Every {@link StoreOutcome}. */
+export const storeOutcomes: ReadonlyArray<StoreOutcome> = [
+  "success",
+  "failure",
+];
+
 /**
- * Counts the requests that reach the middleware, one per request, by
- * `outcome` ({@link RequestOutcome}). A request whose body cannot be read,
- * such as one over the server's body size limit, fails before its key is
- * claimed and is not counted.
+ * Counts the requests that reach the middleware, by `outcome`
+ * ({@link RequestOutcome}): those without a valid key, and those that reach
+ * the claim, once each. A request that fails in between is not counted, such
+ * as one whose body is over the server's size limit, or whose client goes
+ * while its body is read.
  *
  * The replay rate is `replayed` over the total, and the conflict rate
  * `in_progress` and `mismatch` over it.
@@ -153,6 +164,8 @@ export const responses = Metric.counter("effect_idempotency_responses", {
 export const storeDuration = Metric.timer("effect_idempotency_store_duration", {
   description:
     "Time taken by each call the idempotency middleware made to its store",
+  // From 1 millisecond to about 16 seconds.
+  boundaries: Metric.exponentialBoundaries({ start: 1, factor: 2, count: 15 }),
 });
 
 /**
