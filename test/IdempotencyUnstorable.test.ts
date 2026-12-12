@@ -476,6 +476,12 @@ describe('Idempotency unstorableResponse: "retain" in IdempotencyMetrics', () =>
     unavailable: count(IdempotencyMetrics.requests, "unavailable"),
     claimed: count(IdempotencyMetrics.requests, "claimed"),
   });
+  const streamCounts = Effect.all({
+    retained: count(IdempotencyMetrics.responses, "over_limit_retained"),
+    released: count(IdempotencyMetrics.responses, "over_limit"),
+    abandoned: count(IdempotencyMetrics.responses, "stream_abandoned"),
+    failed: count(IdempotencyMetrics.responses, "stream_failed"),
+  });
   /** A test with metrics of its own, around the whole environment. */
   const measured = <A, E>(
     label: string,
@@ -565,5 +571,70 @@ describe('Idempotency unstorableResponse: "retain" in IdempotencyMetrics', () =>
           ),
       })),
     ),
+  );
+
+  // Over the limit from its first chunk, so without `onTooLarge` it would be
+  // given up as soon as its client went, and counted `over_limit`.
+  measured(
+    "counts a stream nobody reads past the lock expiry as abandoned, and releases it",
+    () =>
+      Effect.gen(function* () {
+        const ledger = yield* Payments.Ledger;
+        yield* holdCharges;
+        const first = yield* Effect.forkChild(receipt(5));
+        yield* ledger.held;
+        yield* Fiber.interrupt(first);
+        yield* TestClock.adjust("5 minutes");
+        yield* ledger.resume;
+        expect(yield* streamCounts).toEqual({
+          retained: 0,
+          released: 0,
+          abandoned: 1,
+          failed: 0,
+        });
+        expect(yield* onceSettled(receipt(5))).toBe("receipt for pay_2");
+      }),
+    { unstorableResponse: "retain", maxStoredBytes: 10 },
+  );
+
+  measured(
+    "counts a stream that fails past the limit as failed, and releases it",
+    () =>
+      Effect.gen(function* () {
+        yield* Effect.exit(receipt(-1));
+        yield* Effect.exit(onceSettled(receipt(-1)));
+        expect(yield* streamCounts).toEqual({
+          retained: 0,
+          released: 0,
+          abandoned: 0,
+          failed: 2,
+        });
+        expect(yield* charges).toBe(2);
+      }),
+    { unstorableResponse: "retain", maxStoredBytes: 10 },
+  );
+
+  it.effect(
+    "counts a file or form data body it kept as unstorable_retained",
+    () => {
+      const { layer } = statements("retain");
+      return Effect.gen(function* () {
+        yield* print;
+        yield* Effect.flip(print);
+        expect(
+          yield* Effect.all({
+            retained: count(
+              IdempotencyMetrics.responses,
+              "unstorable_retained",
+            ),
+            released: count(IdempotencyMetrics.responses, "unstorable"),
+            unavailable: count(IdempotencyMetrics.requests, "unavailable"),
+          }),
+        ).toEqual({ retained: 1, released: 0, unavailable: 1 });
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+      );
+    },
   );
 });

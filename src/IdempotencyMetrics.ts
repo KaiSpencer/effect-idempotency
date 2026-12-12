@@ -79,10 +79,11 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
  *   once the stream had ended. A store ignores the response of a claim
  *   another request has taken over since, and says nothing, so such a
  *   response is counted here too, and in {@link lockExpired}.
- * - `store_error`: the store failed to write it. The key stays claimed until
- *   `lockExpiry`. The first write counts: if it fails and the write made
- *   when the handler's changes reach the response succeeds, the response is
- *   stored but counted here.
+ * - `store_error`: the store failed to write it, or, under
+ *   `unstorableResponse: "retain"`, the record kept in its place. The key
+ *   stays claimed until `lockExpiry`. The first write counts: if it fails
+ *   and the write made when the handler's changes reach the response
+ *   succeeds, the response is stored but counted here.
  * - `handler_failed`: the handler failed or died.
  * - `error_status`: the handler answered with a status of 400 or above
  *   that is not stored: by default any, and otherwise one the endpoint's
