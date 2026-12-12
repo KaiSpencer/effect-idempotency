@@ -5,8 +5,8 @@ server middleware that makes a retried request return the first response, and
 a client middleware that sends the same key on every retry.
 
 > **Status: in development.** The server middleware works and is tested, with
-> a store in memory and a store in PostgreSQL or SQLite. The client middleware
-> and the Redis store are not written yet.
+> a store in memory, a store in PostgreSQL, MySQL or SQLite, and a store in
+> Redis. The client middleware is not written yet.
 
 **[Read the documentation](https://effect-idempotency.vercel.app)**
 
@@ -87,8 +87,8 @@ has the details.
 - [Behaviour](https://effect-idempotency.vercel.app/behaviour/requests): how
   each request is answered, what is stored, and what happens when a client or
   a process goes away.
-- [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
-  or SQLite, or a store of your own.
+- [Stores](https://effect-idempotency.vercel.app/stores): memory,
+  PostgreSQL, MySQL or SQLite, Redis, or a store of your own.
 - [Reference](https://effect-idempotency.vercel.app/reference/idempotency):
   every export.
 - [Roadmap](https://effect-idempotency.vercel.app/roadmap): what comes next.

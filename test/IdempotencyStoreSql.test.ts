@@ -7,6 +7,7 @@
  */
 import {
   Array as Arr,
+  Cause,
   Context,
   Duration,
   Effect,
@@ -23,12 +24,13 @@ import { Reactivity } from "effect/reactivity";
 import { SqlClient, SqlError, Statement } from "effect/sql";
 import { TestClock } from "effect/testing";
 import { IdempotencyKey, IdempotencyStore } from "../src/index.ts";
+import * as mysqlStore from "../src/internal/mysqlStore.ts";
 import * as sqlStore from "../src/internal/sqlStore.ts";
 import { describe, expect, it, test } from "./support/EffectTest.ts";
 import {
   type Backend,
   backends,
-  reportMissingPostgres,
+  reportMissingSqlServers,
   storeLayer,
 } from "./support/sqlBackends.ts";
 import { storeContract } from "./support/storeContract.ts";
@@ -82,6 +84,29 @@ const until = (done: Effect.Effect<boolean, unknown>) =>
   );
 
 /**
+ * Whether a MySQL connection waits for a lock of the transaction of the
+ * connection `id`. Read from the Performance Schema and not from `sys` or
+ * `information_schema`, which InnoDB answers from a cache that it refreshes
+ * only once nobody has read it for a tenth of a second. A wait is matched by
+ * the transaction and not by the thread it names: for a lock taken on behalf
+ * of another transaction, the thread it names is the waiting one.
+ */
+const blockedBy = (sql: SqlClient.SqlClient, id: number) =>
+  Effect.map(
+    sql<{ waiting: number | bigint | string }>`
+      SELECT COUNT(*) AS waiting
+      FROM performance_schema.data_lock_waits
+      WHERE blocking_engine_transaction_id IN (
+        SELECT locks.engine_transaction_id
+        FROM performance_schema.data_locks AS locks
+        JOIN performance_schema.threads AS threads
+          ON threads.thread_id = locks.thread_id
+        WHERE threads.processlist_id = ${id}
+      )`,
+    (found) => Number(found[0]?.waiting) > 0,
+  );
+
+/**
  * A database that holds nothing, a client of it, and ways to get another
  * client and to open the store through one.
  */
@@ -104,6 +129,11 @@ const setup = (backend: Backend) =>
           Effect.provideService(SqlClient.SqlClient, client),
           Effect.provide(SecureRandom.layerWebCrypto),
         );
+    const isMysql = sql.onDialectOrElse({
+      mysql: () => true,
+      orElse: () => false,
+    });
+    // MySQL's table has one column more, the key of its rows.
     const rows = (table = sqlStore.defaultTable) =>
       Effect.map(
         sql<{
@@ -113,7 +143,9 @@ const setup = (backend: Backend) =>
           token: string;
           expires_at: number | bigint | string;
           response: string | null;
-        }>`SELECT * FROM ${sql(table)} ORDER BY idempotency_key`,
+        }>`
+          SELECT scope, idempotency_key, fingerprint, token, expires_at, response
+          FROM ${sql(table)} ORDER BY idempotency_key`,
         // A `BIGINT` comes back as a number, a bigint or a string, by client.
         (found) =>
           found.map((row) => ({ ...row, expires_at: Number(row.expires_at) })),
@@ -127,6 +159,13 @@ const setup = (backend: Backend) =>
       }>,
     ) => {
       const values = entries.map((entry) => ({
+        ...(isMysql
+          ? {
+              id: new Bun.CryptoHasher("sha256")
+                .update(mysqlStore.identity("scope", entry.key))
+                .digest(),
+            }
+          : {}),
         scope: "scope",
         idempotency_key: entry.key,
         fingerprint: "fingerprint",
@@ -140,10 +179,29 @@ const setup = (backend: Backend) =>
           )
         : Effect.void;
     };
-    return { connect, database, insert, open, rows, sql };
+    /** The names of the indexes of `table`. */
+    const indexes = (table: string) =>
+      Effect.map(
+        sql.onDialectOrElse({
+          pg: () =>
+            sql<{ name: string }>`
+              SELECT indexname AS name FROM pg_indexes
+              WHERE schemaname = current_schema() AND tablename = ${table}`,
+          mysql: () =>
+            sql<{ name: string }>`
+              SELECT index_name AS name FROM information_schema.statistics
+              WHERE table_schema = DATABASE() AND table_name = ${table}`,
+          orElse: () =>
+            sql<{ name: string }>`
+              SELECT name FROM sqlite_master
+              WHERE type = 'index' AND tbl_name = ${table}`,
+        }),
+        (found) => found.map((index) => index.name),
+      );
+    return { connect, database, indexes, insert, open, rows, sql };
   });
 
-reportMissingPostgres();
+reportMissingSqlServers();
 
 for (const backend of backends) {
   storeContract(`layerSql on ${backend.name}`, storeLayer(backend), {
@@ -161,7 +219,7 @@ for (const backend of backends) {
   describe(`layerSql on ${backend.name}: its table`, () => {
     test("creates its table and index, and leaves them be when they exist", () =>
       Effect.gen(function* () {
-        const { open, sql } = yield* setup(backend);
+        const { indexes, open } = yield* setup(backend);
         const first = yield* open();
         yield* first.store.complete(
           yield* claimed(first.store, "k"),
@@ -173,18 +231,7 @@ for (const backend of backends) {
         const second = yield* open();
         expect(yield* tag(second.store, "k")).toBe("Completed");
 
-        const indexes = yield* sql.onDialectOrElse({
-          pg: () =>
-            sql<{ name: string }>`
-              SELECT indexname AS name FROM pg_indexes
-              WHERE schemaname = current_schema()
-                AND tablename = ${sqlStore.defaultTable}`,
-          orElse: () =>
-            sql<{ name: string }>`
-              SELECT name FROM sqlite_master
-              WHERE type = 'index' AND tbl_name = ${sqlStore.defaultTable}`,
-        });
-        expect(indexes.map((index) => index.name)).toContain(
+        expect(yield* indexes(sqlStore.defaultTable)).toContain(
           "effect_idempotency_expires_at_idx",
         );
       }));
@@ -211,25 +258,13 @@ for (const backend of backends) {
     // is exactly that long.
     test("takes the longest table name that leaves room for its index's", () =>
       Effect.gen(function* () {
-        const { open, rows, sql } = yield* setup(backend);
+        const { indexes, open, rows, sql } = yield* setup(backend);
         const table = "t".repeat(48);
         const { store } = yield* open(sql, { table });
         yield* claimed(store, "k");
         expect(yield* rows(table)).toHaveLength(1);
 
-        const indexes = yield* sql.onDialectOrElse({
-          pg: () =>
-            sql<{ name: string }>`
-              SELECT indexname AS name FROM pg_indexes
-              WHERE schemaname = current_schema() AND tablename = ${table}`,
-          orElse: () =>
-            sql<{ name: string }>`
-              SELECT name FROM sqlite_master
-              WHERE type = 'index' AND tbl_name = ${table}`,
-        });
-        expect(indexes.map((index) => index.name)).toContain(
-          `${table}_expires_at_idx`,
-        );
+        expect(yield* indexes(table)).toContain(`${table}_expires_at_idx`);
       }));
 
     // The rows outlive the version of the package that wrote them, so what a
@@ -621,8 +656,8 @@ for (const backend of backends) {
       }));
 
     // The one order of events in which the delete has to look at a row a
-    // second time. PostgreSQL makes the sweep wait for a row another
-    // transaction has written, and then hands it the row as that transaction
+    // second time. PostgreSQL and MySQL make the sweep wait for a row another
+    // transaction has written, and then hand it the row as that transaction
     // left it: no longer the expired response the sweep chose to delete.
     test("does not delete a key whose claim commits while the sweep waits for its row", () =>
       Effect.gen(function* () {
@@ -640,7 +675,12 @@ for (const backend of backends) {
         const noteBackend = backend.serial
           ? Effect.void
           : Effect.map(
-              sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`,
+              sql.onDialectOrElse({
+                mysql: () =>
+                  sql<{ pid: number }>`SELECT CONNECTION_ID() AS pid`,
+                orElse: () =>
+                  sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`,
+              }),
               (found) => {
                 claimBackend = Number(found[0]?.pid);
               },
@@ -666,10 +706,17 @@ for (const backend of backends) {
           // commit: a connection is blocked by the claim's, and nothing but
           // the sweep touches a row of this test's schema.
           const waiting = Effect.map(
-            sql<{ waiting: number | bigint | string }>`
-              SELECT COUNT(*) AS waiting FROM pg_stat_activity
-              WHERE ${claimBackend} = ANY (pg_blocking_pids(pid))`,
-            (found) => Number(found[0]?.waiting) > 0,
+            sql.onDialectOrElse({
+              mysql: () => blockedBy(sql, claimBackend),
+              orElse: () =>
+                Effect.map(
+                  sql<{ waiting: number | bigint | string }>`
+                    SELECT COUNT(*) AS waiting FROM pg_stat_activity
+                    WHERE ${claimBackend} = ANY (pg_blocking_pids(pid))`,
+                  (found) => Number(found[0]?.waiting) > 0,
+                ),
+            }),
+            (blocked) => blocked,
           );
           expect(yield* until(waiting)).toBe(true);
         }
@@ -818,7 +865,7 @@ for (const backend of backends) {
       Effect.gen(function* () {
         const { open, sql } = yield* setup(backend);
         const { store } = yield* open();
-        yield* sql`CREATE TABLE payments (id TEXT PRIMARY KEY)`;
+        yield* sql`CREATE TABLE payments (id VARCHAR(255) PRIMARY KEY)`;
         const payments = Effect.map(
           sql`SELECT id FROM payments`,
           (found) => found.length,
@@ -845,6 +892,126 @@ for (const backend of backends) {
         expect(yield* tag(store, "k")).toBe("Completed");
       }));
   });
+
+  if (backend.name === "MySQL") {
+    describe(`layerSql on ${backend.name}: what MySQL does its own way`, () => {
+      // A text column would compare these as equal under a \`PAD SPACE\`
+      // collation, and could not hold a scope this long in its primary key.
+      test("keeps a scope apart that is longer than an index can hold", () =>
+        Effect.gen(function* () {
+          const { open } = yield* setup(backend);
+          const { store } = yield* open();
+          const long = "s".repeat(100_000);
+          const claimIn = (scope: string) =>
+            Effect.map(
+              store.claim({
+                scope,
+                key: IdempotencyKey.IdempotencyKey.make("k"),
+                fingerprint: IdempotencyStore.Fingerprint.make("fingerprint"),
+                lockExpiry,
+              }),
+              (result) => result._tag,
+            );
+
+          expect(yield* claimIn(long)).toBe("Claimed");
+          expect(yield* claimIn(long)).toBe("InProgress");
+          expect(yield* claimIn(`${long}t`)).toBe("Claimed");
+          expect(yield* claimIn(`${long} `)).toBe("Claimed");
+        }));
+
+      /**
+       * The deadlock a sweep and a claim can get into. The other transaction
+       * has written rows elsewhere and, as a sweep does, locked a range of
+       * the index on `expires_at`, gaps included. The claim locks its row,
+       * and then waits to put the row's new expiry into a locked gap. The
+       * other transaction then reads the row to delete it, and waits for the
+       * claim. InnoDB ends the transaction that has done less, the claim's.
+       */
+      const deadlock = (
+        claimIn: (
+          sql: SqlClient.SqlClient,
+          claiming: Effect.Effect<
+            IdempotencyStore.ClaimResult,
+            IdempotencyStore.IdempotencyStoreError
+          >,
+        ) => Effect.Effect<IdempotencyStore.ClaimResult, unknown>,
+      ) =>
+        Effect.gen(function* () {
+          const { connect, insert, open, sql } = yield* setup(backend);
+          const { store } = yield* open();
+          yield* sql`CREATE TABLE payments (id VARCHAR(255) PRIMARY KEY)`;
+          // A response whose retention is over: the key is free.
+          yield* insert([{ key: "k", expiresAt: 0, response: responseJson }]);
+          const other = yield* connect;
+          const table = other(sqlStore.defaultTable);
+          const index = other(`${sqlStore.defaultTable}_expires_at_idx`);
+          const row = other`UNHEX(SHA2(${mysqlStore.identity("scope", "k")}, 256))`;
+          const locked = yield* Latch.make(false);
+          const read = yield* Latch.make(false);
+          let otherPid = 0;
+
+          const sweeping = yield* Effect.forkChild(
+            other.withTransaction(
+              Effect.gen(function* () {
+                for (let payment = 0; payment < 10; payment++) {
+                  yield* other`INSERT INTO payments (id) VALUES (${`pay_${payment}`})`;
+                }
+                const found = yield* other<{
+                  pid: number;
+                }>`SELECT CONNECTION_ID() AS pid`;
+                otherPid = Number(found[0]?.pid);
+                yield* other`
+                  SELECT token FROM ${table} FORCE INDEX (${index})
+                  WHERE expires_at >= 1000 FOR UPDATE`;
+                yield* locked.open;
+                yield* read.await;
+                yield* other`SELECT token FROM ${table} WHERE id = ${row} FOR UPDATE`;
+              }),
+            ),
+          );
+          yield* locked.await;
+          const claiming = yield* Effect.forkChild(
+            claimIn(sql, claim(store, "k")),
+          );
+          expect(yield* until(blockedBy(sql, otherPid))).toBe(true);
+          yield* read.open;
+
+          // The other transaction won and committed.
+          yield* Fiber.join(sweeping);
+          expect(
+            yield* Effect.map(
+              sql`SELECT id FROM payments`,
+              (found) => found.length,
+            ),
+          ).toBe(10);
+          return yield* Effect.exit(Fiber.join(claiming));
+        });
+
+      test("tries a claim again that lost a deadlock", () =>
+        Effect.gen(function* () {
+          const exit = yield* deadlock((_, claiming) => claiming);
+          expect(exit).toMatchObject(Exit.succeed({ _tag: "Claimed" }));
+        }));
+
+      // InnoDB rolled back the whole transaction, and not only the claim's
+      // savepoint: trying the claim again would run it outside of it.
+      test("fails a claim that lost a deadlock in the application's transaction", () =>
+        Effect.gen(function* () {
+          const exit = yield* deadlock((sql, claiming) =>
+            sql.withTransaction(claiming),
+          );
+          const error = Exit.isFailure(exit)
+            ? Cause.squash(exit.cause)
+            : undefined;
+          expect(error).toBeInstanceOf(IdempotencyStore.IdempotencyStoreError);
+          expect(
+            error instanceof IdempotencyStore.IdempotencyStoreError &&
+              SqlError.isSqlError(error.cause) &&
+              error.cause.reason._tag,
+          ).toBe("DeadlockError");
+        }));
+    });
+  }
 }
 
 describe("layerSql", () => {
@@ -922,12 +1089,12 @@ describe("layerSql", () => {
 
   it.effect("does not build on a database it does not support", () =>
     Effect.gen(function* () {
-      const mysql = yield* SqlClient.make({
+      const mssql = yield* SqlClient.make({
         acquirer: Effect.die(new Error("The test runs no statement")),
         compiler: Statement.makeCompiler({
-          dialect: "mysql",
+          dialect: "mssql",
           placeholder: () => "?",
-          onIdentifier: (value) => `\`${value}\``,
+          onIdentifier: (value) => `[${value}]`,
           onRecordUpdate: () => ["", []],
           onCustom: () => ["", []],
         }),
@@ -939,13 +1106,13 @@ describe("layerSql", () => {
         Layer.build(
           Layer.provide(
             IdempotencyStore.layerSql(),
-            Layer.succeed(SqlClient.SqlClient, mysql),
+            Layer.succeed(SqlClient.SqlClient, mssql),
           ),
         ),
       );
       expect(Exit.isFailure(exit)).toBe(true);
       expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain(
-        "supports PostgreSQL and SQLite",
+        "supports PostgreSQL, MySQL and SQLite",
       );
     }),
   );

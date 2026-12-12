@@ -4,7 +4,8 @@
 
 - The server middleware, `Idempotency.Service` and `Idempotency.layer`.
 - A store in memory, `IdempotencyStore.layerMemory`.
-- A store in PostgreSQL or SQLite, `IdempotencyStore.layerSql`.
+- A store in PostgreSQL, MySQL or SQLite, `IdempotencyStore.layerSql`.
+- A store in Redis, `IdempotencyStore.layerRedis`.
 - Streamed responses, stream and multipart payloads, a size limit for stored
   responses, and `Idempotency.FingerprintBody` to leave a body out of the
   fingerprint. See [Streams and uploads](/behaviour/streams).
@@ -15,13 +16,11 @@ Releases are listed in the
 
 ## Planned
 
-1. **More stores.** A layer for Redis, and MySQL in the SQL store, checked by
-   the same contract tests as the stores there are.
-2. **Client middleware.** The generated client creates one key per call and
+1. **Client middleware.** The generated client creates one key per call and
    keeps it across `Effect.retry`. A `409` is treated as retriable.
-3. **Per-endpoint options.** An optional key, the request fields that make up
+2. **Per-endpoint options.** An optional key, the request fields that make up
    the fingerprint, and a size limit per endpoint.
-4. **Transactional mode.** The key's completion is written in the same
+3. **Transactional mode.** The key's completion is written in the same
    `SqlClient` transaction as the handler's own writes, so a crash cannot
    leave the side effect done and the key unrecorded.
 

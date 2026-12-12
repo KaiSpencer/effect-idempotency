@@ -10,9 +10,11 @@
  */
 import { Context, type Duration, type Effect, Layer, Schema } from "effect";
 import { SecureRandom } from "effect/crypto";
+import type { Redis } from "effect/persistence";
 import type { SqlClient } from "effect/sql";
 import type { IdempotencyKey } from "./IdempotencyKey.ts";
 import * as memoryStore from "./internal/memoryStore.ts";
+import * as redisStore from "./internal/redisStore.ts";
 import * as sqlStore from "./internal/sqlStore.ts";
 
 /**
@@ -140,8 +142,8 @@ export type SqlOptions = sqlStore.Options;
 
 /**
  * A store in a SQL database, through the `SqlClient` the application already
- * provides. It supports PostgreSQL and SQLite 3.35 or later, and the layer
- * fails to build on another database.
+ * provides. It supports PostgreSQL, MySQL 8.0 or later, and SQLite 3.35 or
+ * later, and the layer fails to build on another database.
  *
  * Every server that shares the database shares the keys, and they survive a
  * restart. The layer creates its table and an index if they do not exist, so
@@ -163,5 +165,40 @@ export const layerSql = (
   options?: SqlOptions,
 ): Layer.Layer<IdempotencyStore, never, SqlClient.SqlClient> =>
   Layer.effect(IdempotencyStore, sqlStore.make(options)).pipe(
+    Layer.provide(SecureRandom.layerWebCrypto),
+  );
+
+/** The options of {@link layerRedis}. */
+export type RedisOptions = redisStore.Options;
+
+/**
+ * A store in Redis, through the `Redis` service of `effect/persistence` the
+ * application already provides, such as `BunRedis.layer` of
+ * `@effect/platform-bun` or `NodeRedis.layer` of `@effect/platform-node`.
+ *
+ * Every server that shares the Redis shares the keys. Each key is one Redis
+ * key, a hash, changed only by Lua scripts, so a claim is atomic and the store
+ * works on a Redis Cluster too. Redis removes a key itself once nobody will
+ * read it again: a response at the end of its retention, a claim a day after
+ * its lock expired. So nothing sweeps, and the layer starts no fiber.
+ *
+ * Redis must not evict the keys: run it with `maxmemory-policy noeviction`,
+ * or the policy that evicts keys with a TTL will evict these. A key lost to
+ * eviction or to a failover before a replica had it lets a retry run the
+ * handler again.
+ *
+ * As with {@link layerSql}, a key expires by the `Clock` of the server that
+ * reads it, so keep the servers' clocks close.
+ *
+ * ```ts
+ * const StoreLive = IdempotencyStore.layerRedis().pipe(
+ *   Layer.provide(BunRedis.layer({ url })),
+ * )
+ * ```
+ */
+export const layerRedis = (
+  options?: RedisOptions,
+): Layer.Layer<IdempotencyStore, never, Redis.Redis> =>
+  Layer.effect(IdempotencyStore, redisStore.make(options)).pipe(
     Layer.provide(SecureRandom.layerWebCrypto),
   );

@@ -3,10 +3,11 @@
 The middleware keeps its keys in an `IdempotencyStore`. Provide one to
 `Idempotency.layer`.
 
-| Layer                          | Keeps the keys in                         | Shared between servers | Survives a restart |
-| ------------------------------ | ----------------------------------------- | ---------------------- | ------------------ |
-| `IdempotencyStore.layerMemory` | The process                               | No                     | No                 |
-| `IdempotencyStore.layerSql()`  | PostgreSQL or SQLite, through `SqlClient` | Yes                    | Yes                |
+| Layer                           | Keeps the keys in                                | Shared between servers | Survives a restart |
+| ------------------------------- | ------------------------------------------------ | ---------------------- | ------------------ |
+| `IdempotencyStore.layerMemory`  | The process                                      | No                     | No                 |
+| `IdempotencyStore.layerSql()`   | PostgreSQL, MySQL or SQLite, through `SqlClient` | Yes                    | Yes                |
+| `IdempotencyStore.layerRedis()` | Redis, through `Redis`                           | Yes                    | As Redis persists  |
 
 ## Which one
 
@@ -15,10 +16,11 @@ The middleware keeps its keys in an `IdempotencyStore`. Provide one to
 - **[SQL](/stores/sql)** for anything that runs as more than one process, or
   must keep its keys across a restart. It uses the database the application
   already has.
+- **[Redis](/stores/redis)** for the same, where the application has Redis
+  and not a SQL database, or would rather keep the keys out of it. Redis
+  removes the old keys itself.
 - **[A store of your own](/stores/custom)** for anything else. A store
   implements three operations and holds no HTTP logic.
-
-A Redis store and MySQL support are on the [roadmap](/roadmap).
 
 ## Providing a store
 

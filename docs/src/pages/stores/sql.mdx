@@ -1,14 +1,15 @@
-# SQL store [Keys in PostgreSQL or SQLite, through the SqlClient you already have]
+# SQL store [Keys in PostgreSQL, MySQL or SQLite, through the SqlClient you already have]
 
 `IdempotencyStore.layerSql()` keeps the keys in a SQL database. Every server
 that shares the database shares the keys, and they survive a restart.
 
 ## Requirements
 
-`layerSql` needs the `SqlClient` of a PostgreSQL or SQLite database, from any
-of Effect's clients for them.
+`layerSql` needs the `SqlClient` of a PostgreSQL, MySQL or SQLite database,
+from any of Effect's clients for them: for MySQL, `@effect/sql-mysql2`.
 
 - On another database the layer fails to build.
+- MySQL must be 8.0 or later, with InnoDB.
 - SQLite must be 3.35 or later, the first with `RETURNING`. On an older one
   the layer builds and every claim fails.
 - The layer creates its table and an index if they do not exist, so the
@@ -38,6 +39,27 @@ const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
 }).pipe(
   Layer.provide(IdempotencyStore.layerSql()),
   Layer.provide(PgClient.layer({ url })),
+);
+```
+
+```ts twoslash [MySQL]
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Server.ts
+import { Effect, Layer, Redacted } from "effect";
+import { Idempotency, IdempotencyStore } from "effect-idempotency";
+import { CurrentUser, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+import { MysqlClient } from "@effect/sql-mysql2";
+
+const url = Redacted.make("mysql://localhost:3306/app");
+
+const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
+  scope: Effect.map(CurrentUser, (user) => user.id),
+}).pipe(
+  Layer.provide(IdempotencyStore.layerSql()),
+  Layer.provide(MysqlClient.layer({ url })),
 );
 ```
 
@@ -88,6 +110,33 @@ retention ends after. The response is the JSON of
 `IdempotencyStore.StoredResponse`, its body in base64, so a stored body takes
 a third more room than it has bytes.
 
+### On MySQL
+
+MySQL's table has the same columns and one more, `id`, its primary key: the
+SHA-256 of the scope and the key. A text column would not tell every two
+apart: MySQL compares text by a collation, which can take `a` for `A`, or
+`ö` for `o` and a combining diaeresis, and a `PAD SPACE` collation, which
+`utf8mb4_bin` is, ignores trailing spaces, so that `k` and `k ` are equal.
+An index also limits how long a column in it can be, and a scope has no
+limit.
+
+```sql
+CREATE TABLE effect_idempotency (
+  id              BINARY(32)   NOT NULL, -- SHA-256 of the scope and the key
+  scope           MEDIUMTEXT   CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  idempotency_key VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  fingerprint     MEDIUMTEXT   CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  token           VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  expires_at      BIGINT       NOT NULL,
+  response        LONGTEXT     CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+  PRIMARY KEY (id),
+  INDEX effect_idempotency_expires_at_idx (expires_at)
+) ENGINE = InnoDB;
+```
+
+The hash is of `["scope","key"]` as JSON, every character past ASCII escaped
+as `\uXXXX`, so it is the same whatever character set the connection uses.
+
 ### Another table name
 
 Pass `table` for another name than `effect_idempotency`:
@@ -108,6 +157,13 @@ another schema. The layer fails to build on any other name.
 Claiming a key is one statement, an insert that takes over the row if it has
 expired. It needs no transaction, and of two servers that ask for a free key
 at the same moment only one gets it.
+
+MySQL has no `RETURNING`, so there a claim is that insert and a read of the
+row, in a transaction: the insert locks the row until the read. InnoDB can end
+a claim and a sweep that wait for each other by rolling one of them back, and
+the store then runs it again. Inside the application's transaction it does
+not: InnoDB has rolled back the whole transaction, and the claim fails with
+the error.
 
 That holds while the claim's lock has not expired. After `lockExpiry` another
 request can take the key, even if the first is still running: see
@@ -149,7 +205,10 @@ idempotency middleware, not around it.
 
 ## Limits
 
-- MySQL and SQL Server are not supported.
+- SQL Server is not supported. MariaDB speaks MySQL's dialect but is not
+  tested.
+- On MySQL a stored response must fit in one packet, `max_allowed_packet`:
+  64 MB by default, so this only matters for a large one.
 - On PostgreSQL a scope cannot hold a NUL character. The claim fails, the
   request answers `500` and the handler does not run.
 - If the database is down, so is every endpoint that carries the middleware:
