@@ -4,12 +4,13 @@
 import { IdempotencyError } from "effect-idempotency";
 ```
 
-| Export                     | Status | Title                                                          |
-| -------------------------- | ------ | -------------------------------------------------------------- |
-| `IdempotencyKeyMissing`    | `400`  | The Idempotency-Key header is missing.                         |
-| `IdempotencyKeyInvalid`    | `400`  | The Idempotency-Key header is not a valid key.                 |
-| `IdempotencyKeyMismatch`   | `422`  | The Idempotency-Key was already used with a different request. |
-| `IdempotencyKeyInProgress` | `409`  | A request with this Idempotency-Key is still in progress.      |
+| Export                              | Status | Title                                                                             |
+| ----------------------------------- | ------ | --------------------------------------------------------------------------------- |
+| `IdempotencyKeyMissing`             | `400`  | The Idempotency-Key header is missing.                                            |
+| `IdempotencyKeyInvalid`             | `400`  | The Idempotency-Key header is not a valid key.                                    |
+| `IdempotencyKeyMismatch`            | `422`  | The Idempotency-Key was already used with a different request.                    |
+| `IdempotencyKeyInProgress`          | `409`  | A request with this Idempotency-Key is still in progress.                         |
+| `IdempotencyKeyResponseUnavailable` | `410`  | The request with this Idempotency-Key succeeded, but its response was not stored. |
 
 Each is an `HttpApiError.Problem` class. It is a schema, so an endpoint that
 carries the middleware documents it in OpenAPI and a generated client receives
@@ -51,15 +52,21 @@ const pay = Effect.gen(function* () {
 The `type` of each problem is a link to its section of the README and never
 changes:
 
-| Error                      | `type`                                                                         |
-| -------------------------- | ------------------------------------------------------------------------------ |
-| `IdempotencyKeyMissing`    | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-missing`     |
-| `IdempotencyKeyInvalid`    | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-invalid`     |
-| `IdempotencyKeyMismatch`   | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-mismatch`    |
-| `IdempotencyKeyInProgress` | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-in-progress` |
+| Error                               | `type`                                                                                  |
+| ----------------------------------- | --------------------------------------------------------------------------------------- |
+| `IdempotencyKeyMissing`             | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-missing`              |
+| `IdempotencyKeyInvalid`             | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-invalid`              |
+| `IdempotencyKeyMismatch`            | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-mismatch`             |
+| `IdempotencyKeyInProgress`          | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-in-progress`          |
+| `IdempotencyKeyResponseUnavailable` | `https://github.com/KaiSpencer/effect-idempotency#idempotency-key-response-unavailable` |
 
 ## Declaring them yourself
 
-`Idempotency.Service` already declares all four on the middleware. To declare
+`Idempotency.Service` already declares all five on the middleware. To declare
 them elsewhere, [`Idempotency.errors`](/reference/idempotency#errors) is the
-four classes as a tuple.
+five classes as a tuple.
+
+`IdempotencyKeyResponseUnavailable` is declared whatever the middleware's
+options, so it is in the OpenAPI document of every endpoint that carries the
+middleware, though only `unstorableResponse: "retain"` answers it. A client
+that matches the errors exhaustively has one more case to handle.

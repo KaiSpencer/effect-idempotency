@@ -41,7 +41,7 @@ guide runs against the
 
 ### Declare the middleware in the API
 
-`Idempotency.Service` declares a middleware class with the four
+`Idempotency.Service` declares a middleware class with the five
 [idempotency errors](/errors) already on it. Add it to the endpoints that must
 not run twice, and declare the header with `IdempotencyKey.FromHeader`.
 

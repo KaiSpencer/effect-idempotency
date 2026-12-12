@@ -16,6 +16,8 @@ const start = Effect.fnUntraced(function* (
   options?: {
     readonly maxBytes?: number;
     readonly fibers?: FiberSet.FiberSet;
+    /** Reports a stream that ends over the limit as `"too large"`. */
+    readonly tooLarge?: boolean;
   },
 ) {
   const fibers = options?.fibers ?? (yield* FiberSet.make());
@@ -35,6 +37,9 @@ const start = Effect.fnUntraced(function* (
     maxBytes: options?.maxBytes ?? 1024,
     fibers,
     onEnd: (body) => Deferred.succeed(outcome, decoder.decode(body)),
+    onTooLarge: options?.tooLarge
+      ? Effect.asVoid(Deferred.succeed(outcome, "too large"))
+      : undefined,
     onDiscard: Effect.asVoid(Deferred.succeed(outcome, "discarded")),
     abandonAfter: Effect.sleep("1 minute"),
     scope,
@@ -245,6 +250,88 @@ describe("StreamedResponse", () => {
       expect(yield* streamed.outcome).toBe("xxx");
     }),
   );
+
+  describe("with onTooLarge", () => {
+    it.effect("reports a body that ends over the limit as too large", () =>
+      Effect.gen(function* () {
+        const streamed = yield* start(text("0123456789", "abc"), {
+          maxBytes: 10,
+          tooLarge: true,
+        });
+        expect(yield* read(streamed.body)).toBe("0123456789abc");
+        expect(yield* streamed.outcome).toBe("too large");
+        expect(yield* streamed.closed).toEqual(Exit.void);
+      }),
+    );
+
+    it.effect("still keeps a body of exactly the limit", () =>
+      Effect.gen(function* () {
+        const streamed = yield* start(text("01234", "56789"), {
+          maxBytes: 10,
+          tooLarge: true,
+        });
+        yield* streamed.detach;
+        expect(yield* streamed.outcome).toBe("0123456789");
+      }),
+    );
+
+    it.effect(
+      "reads a stream nobody reads to its end once it is over the limit",
+      () =>
+        Effect.gen(function* () {
+          const gate = yield* Deferred.make<void>();
+          const streamed = yield* start(
+            Stream.concat(
+              text("0123456789", "abc"),
+              Stream.fromEffect(
+                Effect.as(Deferred.await(gate), encoder.encode("def")),
+              ),
+            ),
+            { maxBytes: 10, tooLarge: true },
+          );
+          yield* streamed.detach;
+          yield* settle;
+          expect(yield* streamed.isDone).toBe(false);
+
+          yield* Deferred.succeed(gate, undefined);
+          expect(yield* streamed.outcome).toBe("too large");
+        }),
+    );
+
+    it.effect("still discards a stream that fails over the limit", () =>
+      Effect.gen(function* () {
+        const streamed = yield* start(
+          Stream.concat(text("0123456789", "abc"), Stream.fail("broken")),
+          { maxBytes: 10, tooLarge: true },
+        );
+        expect((yield* Effect.exit(read(streamed.body)))._tag).toBe("Failure");
+        expect(yield* streamed.outcome).toBe("discarded");
+      }),
+    );
+
+    it.effect(
+      "still discards a stream nobody reads when it is abandoned over the limit",
+      () =>
+        Effect.gen(function* () {
+          const { counter, stream } = endless();
+          const streamed = yield* start(
+            Stream.concat(
+              Stream.take(stream, 11),
+              Stream.map(Stream.tick("1 second"), () => encoder.encode("x")),
+            ),
+            { maxBytes: 10, tooLarge: true },
+          );
+          yield* streamed.detach;
+          yield* settle;
+          expect(counter.pulled).toBe(11);
+          expect(yield* streamed.isDone).toBe(false);
+
+          yield* TestClock.adjust("1 minute");
+          expect(yield* streamed.outcome).toBe("discarded");
+          expect(Exit.hasInterrupts(yield* streamed.closed)).toBe(true);
+        }),
+    );
+  });
 
   it.effect("discards the stream when its fibers are interrupted", () =>
     Effect.gen(function* () {

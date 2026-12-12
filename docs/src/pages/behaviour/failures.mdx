@@ -19,8 +19,8 @@ retry. See [Streams and uploads](/behaviour/streams#streamed-responses).
 
 :::warning[A stream nobody reads can be given up]
 Once its client has gone, the middleware stops reading a stream that goes over
-`maxStoredBytes`, or that is still running when `lockExpiry` has passed since
-the claim. It cannot store that response, so it releases the key, and a retry
+`maxStoredBytes`, unless `unstorableResponse` is `"retain"`, or that is still
+running when `lockExpiry` has passed since the claim. It cannot store that response, so it releases the key, and a retry
 runs the handler again, side effects included. See
 [A stream nobody reads](/behaviour/streams#a-stream-nobody-reads).
 :::

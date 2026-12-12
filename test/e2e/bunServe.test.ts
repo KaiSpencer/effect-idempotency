@@ -4,10 +4,15 @@ import { IdempotencyStore } from "../../src/index.ts";
 import { describe, expect, it } from "../support/EffectTest.ts";
 import { serve } from "./bunServer.ts";
 import { charges, create, idempotencyScenarios } from "./scenarios.ts";
+import { unstorableScenarios } from "./unstorableScenarios.ts";
 
 idempotencyScenarios(
   "Bun.serve with HttpRouter.toWebHandler",
   serve(IdempotencyStore.layerMemory),
+);
+
+unstorableScenarios("Bun.serve with HttpRouter.toWebHandler", (options) =>
+  serve(IdempotencyStore.layerMemory, options),
 );
 
 describe("Bun.serve with a maximum body size", () => {
