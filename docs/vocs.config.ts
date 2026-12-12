@@ -96,6 +96,7 @@ export default defineConfig({
         { text: "Scope", link: "/behaviour/scope" },
         { text: "What is stored", link: "/behaviour/stored-responses" },
         { text: "Streams and uploads", link: "/behaviour/streams" },
+        { text: "Per-endpoint options", link: "/behaviour/endpoint-options" },
         { text: "Disconnects and failures", link: "/behaviour/failures" },
         { text: "Limits", link: "/behaviour/limits" },
       ],

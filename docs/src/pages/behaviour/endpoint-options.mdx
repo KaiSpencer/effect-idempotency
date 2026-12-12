@@ -1,0 +1,232 @@
+# Per-endpoint options [Annotations that change the settings for one endpoint or one group]
+
+The options of `Idempotency.layer` are defaults for every endpoint the
+middleware is on. An endpoint, or a group, can replace them with an
+annotation, as it already can with `Idempotency.FingerprintBody`.
+
+| Annotation           | Layer option         | Default       | What it sets                                                          |
+| -------------------- | -------------------- | ------------- | --------------------------------------------------------------------- |
+| `RequireKey`         | `requireKey`         | `true`        | Whether a request without a key is refused, or runs as it is.         |
+| `Retention`          | `retention`          | `"24 hours"`  | How long a stored response is replayed. Zero stores nothing.          |
+| `LockExpiry`         | `lockExpiry`         | `"5 minutes"` | How long a request may hold a key before another request may take it. |
+| `MaxStoredBytes`     | `maxStoredBytes`     | `"1 MiB"`     | The largest response body that is stored.                             |
+| `FingerprintBody`    | `fingerprintBody`    | `true`        | Whether the body is part of the fingerprint.                          |
+| `FingerprintHeaders` | `fingerprintHeaders` | None          | Request headers whose values are part of the fingerprint.             |
+| `StoreStatus`        | `storeStatus`        | Below 400     | Which statuses of a response the handler returns are stored.          |
+
+## Which value wins
+
+For each setting, on its own, the first of these that sets it wins:
+
+1. The endpoint's annotation.
+2. Its group's annotation.
+3. The option given to `Idempotency.layer`.
+4. The default in the table above.
+
+So an endpoint can change one setting and keep the rest from its group, and
+`false`, zero and an empty list are values like any other: an endpoint that
+sets `FingerprintHeaders` to `[]` clears the list its group gives.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+// @filename: Endpoints.ts
+import { Schema } from "effect";
+import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+import { Idempotency, IdempotencyKey } from "effect-idempotency";
+import { Payment, PaymentIdempotency } from "./Api.ts";
+const headers = Schema.Struct({
+  "idempotency-key": IdempotencyKey.FromHeader,
+});
+// ---cut---
+const Payments = HttpApiGroup.make("payments")
+  .add(
+    // Kept for a week, with the group's headers.
+    HttpApiEndpoint.post("create", "/payments", {
+      headers,
+      success: Payment,
+    }).annotate(Idempotency.Retention, "7 days"),
+    // An hour, from the group, and no headers.
+    HttpApiEndpoint.post("quote", "/quotes", {
+      headers,
+      success: Payment,
+    }).annotate(Idempotency.FingerprintHeaders, []),
+  )
+  .annotate(Idempotency.Retention, "1 hour")
+  .annotate(Idempotency.FingerprintHeaders, ["api-version"])
+  .middleware(PaymentIdempotency);
+```
+
+An annotation on the API itself, with `HttpApi.annotate`, is not read: the
+middleware is only given the endpoint and its group. Set an API-wide default
+with the layer's option instead.
+
+The settings are decided once per endpoint, when the server builds its
+routes. A value that cannot be used, such as a duration that does not parse
+or a header name with a space, makes every request to that endpoint die
+before its key is read, with an error that names the endpoint and the
+setting. The same value given to the layer makes the layer fail to build.
+
+## An optional key
+
+Set `RequireKey` to `false` where a client may leave the key out, such as an
+endpoint older clients call without one.
+
+| The request carries              | The middleware                                                                    |
+| -------------------------------- | --------------------------------------------------------------------------------- |
+| No `Idempotency-Key` header      | Runs the handler as if it were not there: nothing is stored.                      |
+| A valid key                      | Claims, stores and replays it, as on any endpoint.                                |
+| A header that is not a valid key | Refuses it with `400` [`IdempotencyKeyInvalid`](/errors#idempotency-key-invalid). |
+
+A request without a key gets no protection: two of them run the handler
+twice. Only a request with a key is made safe to retry.
+
+Declare the header optional on the endpoint too, with `Schema.optional`:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+// @filename: Endpoint.ts
+import { Schema } from "effect";
+import { HttpApiEndpoint } from "effect/http-api";
+import { Idempotency, IdempotencyKey } from "effect-idempotency";
+import { Payment, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const create = HttpApiEndpoint.post("create", "/payments", {
+  headers: Schema.Struct({
+    "idempotency-key": Schema.optional(IdempotencyKey.FromHeader),
+  }),
+  payload: Schema.Struct({ amount: Schema.Number }),
+  success: Payment,
+})
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.RequireKey, false);
+```
+
+The schema and the annotation do different jobs, so they should agree:
+
+- **The schema** is what the OpenAPI document and a generated client see.
+  `Schema.optional` marks the header `required: false`, and a generated
+  client's `headers` argument lets it be left out. A header the schema
+  requires is refused by `HttpApi` with a `400` before the handler runs, even
+  where the annotation lets it be missing.
+- **The annotation** is what the middleware does. It reads the header itself,
+  so a header the schema leaves optional is still refused with
+  `IdempotencyKeyMissing` where `RequireKey` is not `false`.
+
+## Retention and lock expiry
+
+`Retention` and `LockExpiry` take a `Duration.Input`, as the layer's options
+do: a `Duration`, a number of milliseconds, or a string such as
+`"30 seconds"`. `Duration.infinity` keeps a response for good.
+
+A `Retention` of zero stores nothing. The key is still held while the handler
+runs, so a duplicate sent at the same time is answered `409`
+[`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress), and is
+released when the handler ends, so a later retry runs it again. Use it on an
+endpoint where only concurrent duplicates must be stopped.
+
+Give a slow endpoint a longer `LockExpiry` than the rest, rather than raising
+it for all of them: it is also how long a key stays held when a process dies
+mid-request. See
+[Disconnects and failures](/behaviour/failures#a-process-that-dies).
+
+## Size limit
+
+`MaxStoredBytes` takes a `ByteSize.Input`: a number of bytes, or a string such
+as `"512 KiB"`. A response over it is sent but not stored, and its key is
+released. Zero stores only a response without a body, such as a `204`. See
+[Streams and uploads](/behaviour/streams#the-size-limit).
+
+## Headers in the fingerprint
+
+`FingerprintHeaders` lists request headers whose values are part of what
+makes two requests the same request, beside the method, path, query string
+and body. A key reused with another value in one of them, or without one it
+was first sent with, is refused with `422`
+[`IdempotencyKeyMismatch`](/errors#idempotency-key-mismatch).
+
+Use it for a header that changes what the handler does, such as an API
+version or a tenant:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+// @filename: Endpoint.ts
+import { Schema } from "effect";
+import { HttpApiEndpoint } from "effect/http-api";
+import { Idempotency, IdempotencyKey } from "effect-idempotency";
+import { Payment, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const create = HttpApiEndpoint.post("create", "/payments", {
+  headers: Schema.Struct({
+    "idempotency-key": IdempotencyKey.FromHeader,
+    "api-version": Schema.String,
+  }),
+  payload: Schema.Struct({ amount: Schema.Number }),
+  success: Payment,
+})
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.FingerprintHeaders, ["api-version"]);
+```
+
+- **Names** are compared without case, and each must be a valid header name.
+- **The values are hashed**, with their names, with SHA-256 before they reach
+  the store, so the store never holds a value as it was sent. A hash is not
+  encryption: a value that can be guessed, such as a version number, can be
+  found from it. Do not list a header that carries a secret, such as
+  `Authorization`; tell callers apart with the [scope](/behaviour/scope)
+  instead.
+- **Without any**, the fingerprint is the same as before the option existed,
+  so keys already stored keep matching. Adding or changing the list changes
+  the fingerprint of the endpoint's requests, so a retry of a request sent
+  before the change is refused with `422` until its key's retention ends.
+
+A header the list leaves out, such as a trace id, can differ from one retry
+to the next.
+
+## Stored statuses
+
+By default only a response with a status below 400 is stored. `StoreStatus`
+replaces that with a predicate, for an endpoint whose handler answers some
+refusals as a final result a retry should see again:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+// @filename: Endpoint.ts
+import { Schema } from "effect";
+import { HttpApiEndpoint, HttpApiSchema } from "effect/http-api";
+import { Idempotency, IdempotencyKey } from "effect-idempotency";
+import { Payment, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const Rejected = Schema.Struct({ reason: Schema.String }).pipe(
+  HttpApiSchema.status(422),
+);
+
+const create = HttpApiEndpoint.post("create", "/payments", {
+  headers: Schema.Struct({ "idempotency-key": IdempotencyKey.FromHeader }),
+  payload: Schema.Struct({ amount: Schema.Number }),
+  success: [Payment, Rejected],
+})
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.StoreStatus, (status) => status < 500);
+```
+
+It applies to a response the handler **succeeds** with: a success schema with
+its own status, as above, or an `HttpServerResponse` the handler returns. An
+error the handler **fails** with, such as a `Schema.TaggedError` with an
+`httpApiStatus`, is turned into a response by `HttpApi` outside the
+middleware, so it always releases the key and a retry runs the handler again.
+
+Some statuses are never stored, whatever the predicate says:
+
+| Status                     | Why                                                                                    |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| `500` and above            | The server failed. A retry should run the handler again.                               |
+| `413`, `415`, `426`        | `HttpApi` answers these itself when it refuses a request, before the handler runs.     |
+| `408`, `409`, `425`, `429` | They ask the client to retry, which a stored response would answer the same way again. |
+
+A stored response with an error status is replayed like any other, with the
+`Idempotent-Replayed: true` header, and with any change the handler made to it
+just before it was sent, such as a cookie.

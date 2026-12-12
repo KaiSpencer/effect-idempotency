@@ -80,6 +80,25 @@ the whole program: the API, the server and a client that retries.
 [Streams and uploads](https://effect-idempotency.vercel.app/behaviour/streams)
 has the details.
 
+## Per-endpoint options
+
+The options of `Idempotency.layer` are defaults. An endpoint or a group
+replaces any of them with an annotation: `RequireKey` (an optional key),
+`Retention`, `LockExpiry`, `MaxStoredBytes`, `FingerprintBody`,
+`FingerprintHeaders` (headers whose hashed values join the fingerprint) and
+`StoreStatus` (which statuses are stored). The endpoint's annotation wins,
+then the group's, then the layer's option.
+
+```ts
+HttpApiEndpoint.post("create", "/payments", { ... })
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.Retention, "7 days")
+  .annotate(Idempotency.FingerprintHeaders, ["api-version"]);
+```
+
+[Per-endpoint options](https://effect-idempotency.vercel.app/behaviour/endpoint-options)
+has the details.
+
 ## Documentation
 
 - [Getting started](https://effect-idempotency.vercel.app/getting-started):
