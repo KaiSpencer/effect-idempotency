@@ -64,8 +64,9 @@ a stream given up after its client left, the retry runs the handler again: see
 
 ## Handling them in a client
 
-A generated client fails with these errors as typed values, so a `409` can be
-retried by its tag:
+A generated client fails with these errors as typed values.
+[`IdempotencyClient.run`](/client) retries a `409` with the same key, and
+returns the others. By hand, a `409` can be retried by its tag:
 
 ```ts twoslash
 // @filename: Api.ts
@@ -94,3 +95,4 @@ const pay = Effect.gen(function* () {
 ```
 
 The key is made once, outside the retry, so every attempt sends the same one.
+A key made inside it would be a new key per attempt, and a new operation.

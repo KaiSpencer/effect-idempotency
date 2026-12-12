@@ -1,0 +1,214 @@
+# Retrying from a client [One key per operation, sent again on every retry that is safe]
+
+A client that timed out cannot tell whether the server ran its request. The
+key lets it ask again: the same key gets the first response back. That works
+only if every retry sends the same key, and only for a retry the server can
+tell apart from a new request. `IdempotencyClient` does both.
+
+:::info[Not in a published version yet]
+`IdempotencyClient` is merged and will be in the next release. Until then it
+runs against the [repository](https://github.com/KaiSpencer/effect-idempotency)
+only.
+:::
+
+## The key belongs outside the retry
+
+The typed client encodes the endpoint's headers before it runs any client
+middleware, and `Effect.retry` runs the whole call again, middleware
+included. So a key made in the call, or in a middleware, is a new key on
+every attempt, and the server runs each one:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+import { Effect } from "effect";
+import { HttpApiClient } from "effect/http-api";
+import { IdempotencyKey } from "effect-idempotency";
+import { Api } from "./Api.ts";
+declare const client: HttpApiClient.ForApi<typeof Api>;
+// ---cut---
+// Wrong: a new key per attempt. A lost answer charges twice.
+const pay = Effect.suspend(() =>
+  client.payments.create({
+    headers: {
+      "idempotency-key": IdempotencyKey.IdempotencyKey.make(
+        crypto.randomUUID(),
+      ),
+    },
+    payload: { amount: 5 },
+  }),
+).pipe(Effect.retry({ times: 3 }));
+```
+
+`IdempotencyClient.run` makes the key once, before the first attempt, and
+gives the same one to every attempt.
+
+## Running an operation
+
+Provide `IdempotencyClient.layer` with the middleware class from the API,
+where the client is made, and call the endpoint inside `run` with the key it
+passes:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+// ---cut---
+// [!include ~/snippets/Client.ts]
+```
+
+`run` returns what the call returns, and fails with the errors the endpoint
+declares, so the types are those of the typed client.
+
+## What is retried
+
+An attempt that fails is sent again, with the same key, when all of these
+hold:
+
+- **The failure is one a retry can fix.** The server answered
+  [`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress), `409`,
+  because the first request with the key is still running. Or the call
+  failed with an `HttpClientError` whose reason is a `TransportError`: the
+  connection failed or timed out, and the server may have run the request
+  without the answer arriving. `HttpClient.timeout` fails this way.
+- **The endpoint is protected.** The request went through the client half of
+  an idempotency middleware, which `IdempotencyClient.layer` provides. A
+  call to an endpoint without the middleware is not retried, because its
+  server would run it again.
+- **The request carried the operation's key.** A call that sends a key of its
+  own is not retried.
+- **The body is the same bytes each time.** An empty body or bytes, which is
+  what a JSON, text or form-urlencoded payload is sent as. A stream may be
+  read only once. Form data is sent with a new multipart boundary on each
+  attempt, so the server fingerprints the retry as another request.
+
+Every other failure is returned as it is, on the first attempt:
+
+| Failure                                                         | Retried            |
+| --------------------------------------------------------------- | ------------------ |
+| `IdempotencyKeyInProgress`, `409`                               | Yes                |
+| `TransportError`, a timeout included                            | Yes                |
+| `IdempotencyKeyMismatch`, `422`                                 | No: send a new key |
+| `IdempotencyKeyMissing` or `IdempotencyKeyInvalid`, `400`       | No                 |
+| Any other status, a `409` or `422` of the endpoint's own too    | No                 |
+| An endpoint's declared errors                                   | No                 |
+| A response that does not decode                                 | No                 |
+| A stream or form data body                                      | No                 |
+| An endpoint without the middleware, or a client without `layer` | No                 |
+
+A handler that fails releases its key on the server, so the next request
+with the key runs it again. `run` leaves that decision to the caller: a
+declined payment is not retried.
+
+## Backoff
+
+By default `run` waits 100 milliseconds before the first retry, doubles the
+wait each time, adds jitter, and gives up after 5 retries, about 3 seconds in
+all. Then it fails with the last error. Pass a `Schedule` to change that:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+import { Effect, Schedule } from "effect";
+import { HttpApiClient } from "effect/http-api";
+import { IdempotencyClient } from "effect-idempotency";
+import { Api } from "./Api.ts";
+declare const client: HttpApiClient.ForApi<typeof Api>;
+// ---cut---
+const pay = IdempotencyClient.run(
+  (key) =>
+    client.payments.create({
+      headers: { "idempotency-key": key },
+      payload: { amount: 5 },
+    }),
+  {
+    // A streamed response is answered 409 until it ends.
+    schedule: Schedule.exponential("500 millis").pipe(
+      Schedule.upTo({ times: 8 }),
+    ),
+  },
+);
+```
+
+The schedule decides the delays only. Which failures are retried does not
+change.
+
+## Keeping a key across a restart
+
+A key in memory is lost with the process. For an operation that must survive
+a restart, make the key first, keep it with the operation, and pass it to
+`run`:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+import { Effect } from "effect";
+import { HttpApiClient } from "effect/http-api";
+import { IdempotencyClient, type IdempotencyKey } from "effect-idempotency";
+import { Api } from "./Api.ts";
+declare const client: HttpApiClient.ForApi<typeof Api>;
+declare const saveOrder: (
+  key: IdempotencyKey.IdempotencyKey,
+) => Effect.Effect<void>;
+// ---cut---
+const placeOrder = Effect.gen(function* () {
+  const key = yield* IdempotencyClient.makeKey;
+  yield* saveOrder(key);
+  return yield* charge(key);
+});
+
+// After a restart, call `charge` with the saved key: the server replays the
+// payment if it was made, and makes it if not.
+const charge = (key: IdempotencyKey.IdempotencyKey) =>
+  IdempotencyClient.run(
+    (key) =>
+      client.payments.create({
+        headers: { "idempotency-key": key },
+        payload: { amount: 5 },
+      }),
+    { key },
+  );
+```
+
+`makeKey` is a random UUID. It reads the `SecureRandom` service when one is
+provided, and Web Crypto otherwise. A key of your own, such as an order id,
+works too: check it with `IdempotencyKey.IdempotencyKey.make`. It must be
+unique within the [scope](/behaviour/scope).
+
+The server keeps a response for its `retention`, 24 hours by default. A key
+used after that runs the handler again.
+
+## Endpoints that do not declare the header
+
+The middleware reads the header whether or not the endpoint declares it. On
+an endpoint that does not, the client half adds the operation's key to the
+request. Outside `run` it adds nothing: a key made per request would be a
+new key per retry.
+
+## Uploads
+
+A body that is not bytes is not retried. To retry an upload, declare its
+payload as bytes, with `HttpApiSchema.asUint8Array()`, and encode it once,
+outside the call, so that each attempt sends the same bytes.
+
+## Limits
+
+- **One call per `run`.** Every call inside `run` gets its key. A second
+  request with the same key and a different body is answered
+  `IdempotencyKeyMismatch`.
+- **Only typed clients.** `run` sees a request through the client half of the
+  middleware, which only `HttpApiClient` runs. A plain `HttpClient` call can
+  still send the key `run` gives it, but is not retried.
+- **A retry can run the handler again** when the first request did not
+  succeed and so was not stored, or after the server's `lockExpiry`. That is
+  the server's [behaviour](/behaviour/failures), and the same for any client.
+- **`run` does not time out.** A request that hangs waits as long as the
+  `HttpClient` lets it. Give the client a timeout with `HttpClient.timeout`:
+  it fails with a `TransportError`, which `run` retries.

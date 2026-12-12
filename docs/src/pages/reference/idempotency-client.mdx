@@ -1,0 +1,111 @@
+# IdempotencyClient [The client: one key per operation, kept across every retry]
+
+```ts twoslash
+import { IdempotencyClient } from "effect-idempotency";
+```
+
+| Export                                | Kind      | What it is                                                 |
+| ------------------------------------- | --------- | ---------------------------------------------------------- |
+| [`run`](#run)                         | Function  | Runs one operation with one key, and retries it when safe. |
+| [`layer`](#layer)                     | Function  | Provides the client half of an idempotency middleware.     |
+| [`makeKey`](#makekey)                 | Effect    | Makes a new key: a random UUID.                            |
+| [`Options`](#options)                 | Interface | The options of `run`.                                      |
+| [`defaultSchedule`](#defaultschedule) | Schedule  | The retry schedule of `run` by default.                    |
+
+[Retrying from a client](/client) is the guide.
+
+## run
+
+Runs one idempotent operation: makes its key, passes it to `call`, and
+retries `call` with the same key when that is safe.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+import { Effect } from "effect";
+import { HttpApiClient } from "effect/http-api";
+import { IdempotencyClient } from "effect-idempotency";
+import { Api } from "./Api.ts";
+declare const client: HttpApiClient.ForApi<typeof Api>;
+// ---cut---
+const pay = IdempotencyClient.run((key) =>
+  client.payments.create({
+    headers: { "idempotency-key": key },
+    payload: { amount: 5 },
+  }),
+);
+```
+
+**Arguments**
+
+| Argument  | Type                                       | Description                                                  |
+| --------- | ------------------------------------------ | ------------------------------------------------------------ |
+| `call`    | `(key: IdempotencyKey) => Effect<A, E, R>` | Sends the request with `key`. Runs once per attempt.         |
+| `options` | [`Options`](#options)                      | Optional. A key to resume an operation with, and a schedule. |
+
+**Returns** what `call` returns, with its error and requirement types.
+
+An attempt is retried when it failed with `IdempotencyKeyInProgress`, or with
+an `HttpClientError` whose reason is a `TransportError`, and its request went
+through the client half of an idempotency middleware with the operation's key
+and a body of bytes or none. Every other failure is returned on the first
+attempt. See [What is retried](/client#what-is-retried).
+
+`call` must not make a key of its own: it runs again for each retry, and a
+new key is a new operation. Make one call per `run`.
+
+## layer
+
+Provides the client half of an idempotency middleware declared with
+[`Idempotency.Service`](/reference/idempotency#service). Provide it where the
+typed client is made.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Client.ts
+import { IdempotencyClient } from "effect-idempotency";
+import { PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const PaymentIdempotencyClient = IdempotencyClient.layer(PaymentIdempotency);
+//    ^?
+```
+
+Inside [`run`](#run), it records the request each attempt sends, which is how
+`run` knows the call reached a protected endpoint. On an endpoint that does
+not declare the `Idempotency-Key` header, it adds the operation's key.
+Outside `run`, it lets the request through as it is.
+
+## makeKey
+
+Makes a new key: a random UUID, from the `SecureRandom` service when one is
+provided and from Web Crypto otherwise.
+
+```ts twoslash
+import { Effect } from "effect";
+import { IdempotencyClient } from "effect-idempotency";
+// ---cut---
+const key = Effect.runSync(IdempotencyClient.makeKey);
+//    ^?
+```
+
+`run` calls it once per operation. Call it yourself to keep the key before
+the first attempt, so that a process that restarts can pass it to `run`
+again. See [Keeping a key across a restart](/client#keeping-a-key-across-a-restart).
+
+## Options
+
+| Option     | Type                | Description                                                                                     |
+| ---------- | ------------------- | ----------------------------------------------------------------------------------------------- |
+| `key`      | `IdempotencyKey`    | Optional. The key of the operation. Leave it out for a new one; pass a kept key to resume it.   |
+| `schedule` | `Schedule<unknown>` | Optional. When to retry, and how many times. Defaults to [`defaultSchedule`](#defaultschedule). |
+
+The schedule decides the delays only: which failures are retried is fixed.
+
+## defaultSchedule
+
+Exponential backoff from 100 milliseconds, with jitter, at most 5 retries.
+The last waits about 1.6 seconds, and all of them together about 3.
