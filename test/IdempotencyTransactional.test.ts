@@ -62,7 +62,7 @@ const Outcome = Schema.Literals([
   "succeed",
   "decline",
   "die",
-  // Answers 400 with a response, not a failure.
+  // Answers 402 with a response, not a failure.
   "answerError",
   "stream",
   // Sets a cookie as a change to the response made just before it is sent.
@@ -151,7 +151,7 @@ const OrdersLive = HttpApiBuilder.group(
           case "die":
             return yield* Effect.die(new Error("the handler died"));
           case "answerError":
-            return HttpServerResponse.text("refused", { status: 400 });
+            return HttpServerResponse.text("refused", { status: 402 });
           case "stream":
             return HttpServerResponse.stream(
               Stream.encodeText(Stream.make(payload.id)),
@@ -359,7 +359,7 @@ for (const backend of backends) {
     test("rolls back the writes of a handler that answers with an error, and sends the answer", () =>
       Effect.gen(function* () {
         const answer = yield* create("answerError");
-        expect(answer).toMatchObject({ status: 400, body: "refused" });
+        expect(answer).toMatchObject({ status: 402, body: "refused" });
         expect(yield* orders).toEqual([]);
         expect(yield* keys).toEqual([]);
       }));
@@ -392,12 +392,12 @@ for (const backend of backends) {
       () =>
         Effect.gen(function* () {
           const first = yield* create("answerError");
-          expect(first).toMatchObject({ status: 400, body: "refused" });
+          expect(first).toMatchObject({ status: 402, body: "refused" });
           expect(yield* orders).toEqual(["order-1"]);
           expect(yield* keys).toEqual([{ key: "k1", stored: true }]);
 
           const retry = yield* create("answerError");
-          expect(retry).toMatchObject({ status: 400, replayed: true });
+          expect(retry).toMatchObject({ status: 402, replayed: true });
           expect(yield* runs).toBe(1);
         }),
       { storeStatus: (status) => status < 500 },
