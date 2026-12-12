@@ -117,6 +117,8 @@ export const unstorableScenarios = (
           retry = yield* Effect.exit(receipt(-1));
         }
         expect(retry._tag === "Success" && retry.value.status).not.toBe(410);
+        // The retry's charge runs in its stream, after its headers arrive.
+        yield* chargesReach(2);
         expect(yield* charges).toBe(2);
       }));
   });
