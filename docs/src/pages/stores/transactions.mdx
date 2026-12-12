@@ -77,12 +77,27 @@ transaction, and its writes are not rolled back.
 The key is claimed first, on its own, and the claim commits before the
 handler runs. Then, in one transaction:
 
-| The handler                                     | The transaction | The key  | The request                |
-| ----------------------------------------------- | --------------- | -------- | -------------------------- |
-| Succeeds below 400, with a body in memory       | Commits         | Stored   | Gets the response          |
-| Fails, dies, or answers 400 or above            | Rolls back      | Released | Gets the failure or answer |
-| Succeeds with a body the transaction can't hold | Rolls back      | Released | Answers `500`              |
-| Succeeds, but another request has the key now   | Rolls back      | Theirs   | Answers `409`              |
+The transaction commits only with the response stored in it.
+
+| The handler                                                    | The transaction | The key  | The request       |
+| -------------------------------------------------------------- | --------------- | -------- | ----------------- |
+| Returns a response that is stored                              | Commits         | Stored   | Gets the response |
+| Fails or dies                                                  | Rolls back      | Released | Gets the failure  |
+| Returns a response of 400 or above that is not stored          | Rolls back      | Released | Gets the response |
+| Returns a success that is not stored                           | Rolls back      | Released | Answers `500`     |
+| Returns a stored response, but another request has the key now | Rolls back      | Theirs   | Answers `409`     |
+
+A response is stored as with `layer`: its status must be one the endpoint's
+`storeStatus` stores, below 400 by default, its body must be in memory and
+of at most `maxStoredBytes`, and the retention must be above zero. An error
+response that `storeStatus` stores, such as a `409` that says the order
+exists, commits with the handler's writes. A success that is not stored is
+never sent, since the writes it reports were undone: `unstorableResponse`
+does not apply here, and `"retain"` keeps nothing.
+
+The [per-endpoint options](/behaviour/endpoint-options) apply as they do to
+`layer`. On an endpoint whose key is optional, a request without one runs
+the handler without a transaction, as if the middleware were not there.
 
 When the transaction cannot commit, or the response cannot be stored, the
 request answers `500` and the key is released. If a commit that reported a

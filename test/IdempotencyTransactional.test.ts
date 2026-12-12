@@ -387,6 +387,44 @@ for (const backend of backends) {
       { maxStoredBytes: 4 },
     );
 
+    test(
+      "commits an error response that storeStatus stores, with the handler's writes",
+      () =>
+        Effect.gen(function* () {
+          const first = yield* create("answerError");
+          expect(first).toMatchObject({ status: 400, body: "refused" });
+          expect(yield* orders).toEqual(["order-1"]);
+          expect(yield* keys).toEqual([{ key: "k1", stored: true }]);
+
+          const retry = yield* create("answerError");
+          expect(retry).toMatchObject({ status: 400, replayed: true });
+          expect(yield* runs).toBe(1);
+        }),
+      { storeStatus: (status) => status < 500 },
+    );
+
+    test(
+      "rolls back a success that storeStatus does not store, and fails instead of sending it",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("succeed")).toContain("storeStatus");
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+        }),
+      { storeStatus: (status) => status !== 200 },
+    );
+
+    test(
+      "rolls back a success it cannot store even when unstorableResponse is retain",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("stream")).toContain("cannot store");
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+        }),
+      { unstorableResponse: "retain" },
+    );
+
     test("rolls back when the key is no longer the request's, and answers 409", () =>
       Effect.gen(function* () {
         expect((yield* create("loseKey")).status).toBe(409);

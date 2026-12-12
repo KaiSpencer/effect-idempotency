@@ -7,15 +7,16 @@
  * runs. The transaction then holds the handler's writes and the stored
  * response, and they commit together or not at all.
  */
-import { Cause, Effect, Exit, type Scope } from "effect";
+import { Cause, Duration, Effect, Exit, type Scope } from "effect";
 import type { SecureRandom } from "effect/crypto";
 import { SqlClient } from "effect/sql";
 import { IdempotencyKeyInProgress } from "../IdempotencyError.ts";
+import type { ResponseOutcome } from "../IdempotencyMetrics.ts";
 import {
-  classify,
   type Execution,
   type Outcome,
   type RunOptions,
+  storesStatus,
 } from "./execution.ts";
 import * as sqlStore from "./sqlStore.ts";
 import * as StoredResponse from "./storedResponse.ts";
@@ -27,13 +28,16 @@ const rolledBack: unique symbol = Symbol("effect-idempotency/rolledBack");
  * The SQL store, on the client the handlers use, and a way to run a handler
  * in a transaction of that client.
  *
- * In the transaction, after the handler:
+ * The transaction commits only with the response stored in it. After the
+ * handler:
  *
- * - A failure, a defect or an error response rolls back, and the key is
- *   released.
- * - A response that cannot be stored there and then, because its body is a
- *   stream, a file or form data, or is over `maxStoredBytes`, rolls back and
- *   dies: the handler's writes are undone, so its success must not be sent.
+ * - A failure or a defect rolls back, and the key is released.
+ * - A response that is not stored rolls back, and the key is released: one
+ *   the endpoint's `storeStatus` does not store, an error response without a
+ *   body, any response under a retention of zero, and one whose body is a
+ *   stream, a file or form data, or is over `maxStoredBytes`. A response of
+ *   400 or above is still sent. A success is not: the handler's writes are
+ *   undone, so the request dies instead. `unstorableResponse` does not apply.
  * - Otherwise the response is stored only if the claim is still this
  *   request's. If another request has taken the key since, its lock having
  *   expired, the transaction rolls back and the request fails with
@@ -57,8 +61,7 @@ export const make = Effect.fnUntraced(function* (
   const run = <E, R>({
     claim,
     handler,
-    maxStoredBytes,
-    retention,
+    settings,
   }: RunOptions<E, R>): Effect.Effect<
     Outcome<E | IdempotencyKeyInProgress>,
     never,
@@ -79,25 +82,51 @@ export const make = Effect.fnUntraced(function* (
           return yield* rollBack({ _tag: "Failed", cause: exit.cause });
         }
         const response = exit.value;
-        if (response.status >= 400) {
-          return yield* rollBack({
-            _tag: "Returned",
-            response,
-            kind: { _tag: "None" },
-            stored: false,
-          });
+        /** Rolls back a response that is not stored, as the middleware would. */
+        const notStored = (
+          outcome: ResponseOutcome,
+          why: string,
+        ): Effect.Effect<never, typeof rolledBack> =>
+          response.status >= 400
+            ? rollBack({ _tag: "Discarded", response, outcome: "error_status" })
+            : rollBack({
+                _tag: "Failed",
+                outcome,
+                cause: Cause.die(
+                  new Error(
+                    `effect-idempotency: Idempotency.layerTransactional cannot store this response, so its transaction was rolled back: ${why}`,
+                  ),
+                ),
+              });
+
+        if (!(yield* storesStatus(settings, response.status))) {
+          return yield* notStored(
+            "not_stored",
+            `storeStatus does not store the status ${response.status}.`,
+          );
         }
-        const kind = classify(response, maxStoredBytes);
+        if (!Duration.isPositive(settings.retention)) {
+          return yield* notStored("not_stored", "the retention is zero.");
+        }
+        const kind = StoredResponse.storable(response);
         if (kind._tag !== "Bytes") {
-          return yield* rollBack({
-            _tag: "Failed",
-            cause: Cause.die(
-              new Error(
-                "effect-idempotency: Idempotency.layerTransactional cannot store this response, so its transaction was rolled back. It stores a body in memory of at most maxStoredBytes, and not a stream, a file or form data.",
-              ),
-            ),
-          });
+          return yield* notStored(
+            "unstorable",
+            "it stores a body in memory, and not a stream, a file or form data.",
+          );
         }
+        // Not told from the response Effect sends when the request fails
+        // after the handler, as with `layer`.
+        if (response.status >= 400 && kind.body === undefined) {
+          return yield* notStored("error_status", "its body is empty.");
+        }
+        if ((kind.body?.length ?? 0) > settings.maxStoredBytes) {
+          return yield* notStored(
+            "over_limit",
+            "its body is over maxStoredBytes.",
+          );
+        }
+        const retention = settings.retention;
         // On PostgreSQL, a statement of the handler that failed aborts the
         // transaction, even when the handler went on, and this write is the
         // first to find out.
@@ -124,7 +153,7 @@ export const make = Effect.fnUntraced(function* (
             cause: Cause.fail(new IdempotencyKeyInProgress()),
           });
         }
-        return { _tag: "Returned", response, kind, stored: true } as const;
+        return { _tag: "Returned", response, stored: true } as const;
       });
 
       return Effect.map(

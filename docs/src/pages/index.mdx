@@ -3,14 +3,16 @@ import { Card, Cards } from "vocs";
 # effect-idempotency [Idempotency-Key handling for Effect's HttpApi]
 
 `effect-idempotency` is a server middleware for [Effect](https://effect.website)'s
-`HttpApi`. An endpoint that carries it runs once per `Idempotency-Key`, and
-every retry with the same key gets the first response back.
+`HttpApi`, and a client for it. An endpoint that carries the middleware runs
+once per `Idempotency-Key`, and every retry with the same key gets the first
+response back. The client makes one key per operation and sends it again on
+every retry that is safe.
 
 :::warning[In development]
-The server middleware works and is tested, with a store in memory and a store
-in PostgreSQL or SQLite. Both are merged and will be in the next release;
-version 0.0.1 does not have them yet. The client middleware and the Redis
-store are not written. See the [roadmap](/roadmap).
+Version 0.1.0 has the server middleware, a store in memory and a store in
+PostgreSQL or SQLite. The client, `IdempotencyClient`, is merged and will be
+in the next release. The Redis store is not written. See the
+[roadmap](/roadmap).
 :::
 
 ## Why
@@ -50,7 +52,8 @@ const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
 ```
 
 [Getting started](/getting-started) builds the whole example: the API, the
-server and a client that retries.
+server and a client that retries. [Retrying from a client](/client) says what
+the client retries, and what it does not.
 
 ## What a client sees
 

@@ -8,8 +8,8 @@ large a stored response may be.
 | Body                                 | What the middleware does                                                                                  |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
 | A streamed response                  | Sends it as it is read, and stores it once it has ended.                                                  |
-| A response over `maxStoredBytes`     | Sends it whole, does not store it, and releases the key.                                                  |
-| A file or form data response         | Sends it, does not store it, and releases the key.                                                        |
+| A response over `maxStoredBytes`     | Sends it whole, does not store it, and releases the key, or keeps it under `"retain"`.                    |
+| A file or form data response         | Sends it, does not store it, and releases the key, or keeps it under `"retain"`.                          |
 | A `Stream` or multipart payload      | Reads it whole before the handler, as part of the fingerprint. The handler reads it from memory.          |
 | A payload the fingerprint leaves out | Leaves it for the handler to read as it arrives. Only the digest headers stand for it in the fingerprint. |
 
@@ -58,6 +58,13 @@ so that it can store the response, but it stops, and releases the key, when:
 - `lockExpiry` has passed since the request claimed its key, since another
   request may hold the key by then.
 
+Under `unstorableResponse: "retain"`, going over `maxStoredBytes` does not
+stop it: the middleware reads on, keeping nothing of what it reads, until the
+stream ends, which keeps the key, or `lockExpiry` passes, which releases it.
+Until then the stream holds a fiber and whatever the handler opened for it,
+such as a database cursor, though no client reads it. Keep `lockExpiry` short
+for an endpoint that streams large responses.
+
 So a stream that never ends, such as a feed of events, is not read for ever
 after its client has gone. While the client is still connected, a stream runs
 as long as it runs.
@@ -90,11 +97,13 @@ key is released, so a retry runs the handler again. A streamed one is released
 when it ends. The limit bounds what one key takes in the store, and the memory
 the copy of a streamed response takes while it is read.
 
-:::warning[A response over the limit is not protected]
+:::warning[A response over the limit is not protected by default]
 A retry of a request whose response was over the limit runs its side effect
 again. Raise the limit for an endpoint whose responses can be large, or return
 something small, such as the id of a stored result, and serve the large body
-from another endpoint.
+from another endpoint. Or set `unstorableResponse: "retain"`, so the retry is
+answered `410` instead: see
+[Keeping the key of a response that is not stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 :::
 
 ## Streamed and multipart payloads

@@ -15,6 +15,7 @@ import {
   Latch,
   Layer,
   Logger,
+  Schema,
   Scope,
 } from "effect";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
@@ -280,6 +281,48 @@ for (const backend of backends) {
         });
         yield* TestClock.adjust(1);
         expect(yield* tag(store, "k")).toBe("Claimed");
+      }));
+
+    // The record `unstorableResponse: "retain"` keeps is a response with one
+    // more field, in the same column, so the table needs no migration. A
+    // server on an earlier version, which does not know the field, reads it
+    // as the problem the field's record is.
+    test("writes and reads the record of a response that was not stored as documented", () =>
+      Effect.gen(function* () {
+        const { insert, open, rows } = yield* setup(backend);
+        const { store } = yield* open();
+        const record: IdempotencyStore.StoredResponse = {
+          status: 410,
+          headers: { "content-type": "application/problem+json" },
+          cookies: [],
+          body: new Uint8Array([123, 125]),
+          notStored: { status: 201, reason: "TooLarge" },
+        };
+        const recordJson =
+          '{"status":410,"headers":{"content-type":"application/problem+json"},"cookies":[],"body":"e30=","notStored":{"status":201,"reason":"TooLarge"}}';
+
+        yield* store.complete(yield* claimed(store, "k"), record, retention);
+        expect((yield* rows())[0]?.response).toBe(recordJson);
+
+        yield* insert([{ key: "k2", expiresAt: 1, response: recordJson }]);
+        expect(yield* claim(store, "k2")).toEqual({
+          _tag: "Completed",
+          fingerprint: IdempotencyStore.Fingerprint.make("fingerprint"),
+          response: record,
+        });
+
+        const { notStored: _, ...earlier } = record;
+        expect(
+          Schema.decodeUnknownSync(
+            Schema.fromJsonString(
+              Schema.toCodecJson(
+                IdempotencyStore.StoredResponse.mapFields(
+                  ({ notStored: _, ...fields }) => fields,
+                ),
+              ),
+            ),
+          )(recordJson),
+        ).toEqual(earlier);
       }));
 
     test("can be opened by many servers at once on a database that holds nothing", () =>
