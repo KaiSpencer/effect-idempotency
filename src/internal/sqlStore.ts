@@ -20,6 +20,17 @@ export interface Options {
   readonly table?: string | undefined;
 }
 
+/**
+ * Stores the response of a claim, as `complete` does, and says whether it
+ * did: `false` when the claim is void, because another request has claimed
+ * the key since, or it has been released or swept.
+ */
+export type CompleteOwned = (
+  claim: Claim,
+  response: StoredResponse,
+  retention: Duration.Duration,
+) => Effect.Effect<boolean, IdempotencyStoreError>;
+
 /** The table used when none is named. */
 export const defaultTable = "effect_idempotency";
 
@@ -94,6 +105,7 @@ export const makeWithSweep = Effect.fnUntraced(function* (
 ): Effect.fn.Return<
   {
     readonly store: IdempotencyStore["Service"];
+    readonly completeOwned: CompleteOwned;
     readonly sweep: Effect.Effect<number, IdempotencyStoreError>;
   },
   never,
@@ -221,22 +233,36 @@ export const makeWithSweep = Effect.fnUntraced(function* (
   const owned = (claim: Claim) =>
     sql`scope = ${claim.scope} AND idempotency_key = ${claim.key} AND token = ${claim.token}`;
 
-  // A response past its retention is gone, whether or not a sweep has
-  // deleted its row yet, so a claim cannot bring it back.
-  const complete: IdempotencyStore["Service"]["complete"] = Effect.fnUntraced(
-    function* (claim, response, retention) {
-      const now = yield* Clock.currentTimeMillis;
-      const json = yield* encodeResponse(response);
-      yield* sql`
-        UPDATE ${table}
-        SET response = ${json},
-            expires_at = ${time(now + Duration.toMillis(retention))}
-        WHERE ${owned(claim)}
-          AND (response IS NULL OR expires_at > ${time(now)})
-      `;
-    },
-    Effect.mapError(fail),
-  );
+  /**
+   * `complete`, which also says whether it stored the response: `false` when
+   * the claim is void. Run in a transaction, the row stays locked until it
+   * ends, so a request that would take the key waits for it.
+   *
+   * A response past its retention is gone, whether or not a sweep has
+   * deleted its row yet, so a claim cannot bring it back.
+   */
+  const completeOwned: CompleteOwned = Effect.fnUntraced(function* (
+    claim,
+    response,
+    retention,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const json = yield* encodeResponse(response);
+    const rows = yield* sql`
+      UPDATE ${table}
+      SET response = ${json},
+          expires_at = ${time(now + Duration.toMillis(retention))}
+      WHERE ${owned(claim)}
+        AND (response IS NULL OR expires_at > ${time(now)})
+      RETURNING 1 AS stored
+    `;
+    return rows.length > 0;
+  }, Effect.mapError(fail));
+  const complete: IdempotencyStore["Service"]["complete"] = (
+    claim,
+    response,
+    retention,
+  ) => Effect.asVoid(completeOwned(claim, response, retention));
 
   const release: IdempotencyStore["Service"]["release"] = (claim) =>
     sql`DELETE FROM ${table} WHERE ${owned(claim)} AND response IS NULL`.pipe(
@@ -278,18 +304,24 @@ export const makeWithSweep = Effect.fnUntraced(function* (
     return total;
   }).pipe(Effect.mapError(fail));
 
-  return { store: { claim, complete, release }, sweep };
+  return { store: { claim, complete, release }, completeOwned, sweep };
 });
 
-/** The store, sweeping on a schedule for as long as the scope is open. */
-export const make = Effect.fnUntraced(function* (
+/**
+ * The store and its `completeOwned`, sweeping on a schedule for as long as
+ * the scope is open.
+ */
+export const makeWithCompleteOwned = Effect.fnUntraced(function* (
   options?: Options,
 ): Effect.fn.Return<
-  IdempotencyStore["Service"],
+  {
+    readonly store: IdempotencyStore["Service"];
+    readonly completeOwned: CompleteOwned;
+  },
   never,
   SqlClient.SqlClient | SecureRandom.SecureRandom | Scope.Scope
 > {
-  const { store, sweep } = yield* makeWithSweep(options);
+  const { completeOwned, store, sweep } = yield* makeWithSweep(options);
   yield* sweep.pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning(
@@ -300,5 +332,9 @@ export const make = Effect.fnUntraced(function* (
     Effect.repeat(Schedule.spaced(sweepInterval)),
     Effect.forkScoped,
   );
-  return store;
+  return { store, completeOwned };
 });
+
+/** The store, sweeping on a schedule for as long as the scope is open. */
+export const make = (options?: Options) =>
+  Effect.map(makeWithCompleteOwned(options), ({ store }) => store);

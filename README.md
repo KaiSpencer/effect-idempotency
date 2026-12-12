@@ -89,6 +89,8 @@ has the details.
   a process goes away.
 - [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
   or SQLite, or a store of your own.
+- [Transactional mode](https://effect-idempotency.vercel.app/stores/transactions):
+  commit a handler's database writes and its stored response together.
 - [Reference](https://effect-idempotency.vercel.app/reference/idempotency):
   every export.
 - [Roadmap](https://effect-idempotency.vercel.app/roadmap): what comes next.

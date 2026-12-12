@@ -106,6 +106,7 @@ export default defineConfig({
         { text: "Choosing a store", link: "/stores" },
         { text: "Memory", link: "/stores/memory" },
         { text: "SQL", link: "/stores/sql" },
+        { text: "Transactional mode", link: "/stores/transactions" },
         { text: "Writing a store", link: "/stores/custom" },
       ],
     },

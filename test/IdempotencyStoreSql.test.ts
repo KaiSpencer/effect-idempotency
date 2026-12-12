@@ -844,6 +844,27 @@ for (const backend of backends) {
         expect(yield* payments).toBe(1);
         expect(yield* tag(store, "k")).toBe("Completed");
       }));
+
+    // `complete` does nothing for a void claim, and says nothing of it. The
+    // transactional middleware has to know, to roll back.
+    test("completeOwned says whether the claim still owned the key", () =>
+      Effect.gen(function* () {
+        const { open } = yield* setup(backend);
+        const { completeOwned, store } = yield* open();
+
+        const first = yield* claimed(store, "k");
+        yield* TestClock.adjust(lockExpiry);
+        const second = yield* claimed(store, "k");
+        expect(yield* completeOwned(first, response, retention)).toBe(false);
+        expect(yield* tag(store, "k")).toBe("InProgress");
+        expect(yield* completeOwned(second, response, retention)).toBe(true);
+        expect(yield* tag(store, "k")).toBe("Completed");
+
+        const released = yield* claimed(store, "other");
+        yield* store.release(released);
+        expect(yield* completeOwned(released, response, retention)).toBe(false);
+        expect(yield* tag(store, "other")).toBe("Claimed");
+      }));
   });
 }
 

@@ -18,6 +18,10 @@ The middleware keeps its keys in an `IdempotencyStore`. Provide one to
 - **[A store of your own](/stores/custom)** for anything else. A store
   implements three operations and holds no HTTP logic.
 
+A handler that writes to PostgreSQL or SQLite can go further, with
+[transactional mode](/stores/transactions): its writes and its stored
+response commit in one transaction.
+
 A Redis store and MySQL support are on the [roadmap](/roadmap).
 
 ## Providing a store

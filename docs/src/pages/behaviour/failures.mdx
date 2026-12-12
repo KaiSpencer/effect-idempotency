@@ -69,8 +69,8 @@ const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
 
 :::warning[A crash can still run a side effect twice]
 A crash between the side effect and the stored response means the side effect
-can happen twice. The transactional mode on the [roadmap](/roadmap) closes
-this gap for handlers that write to the same database as the store.
+can happen twice. [Transactional mode](/stores/transactions) closes this gap
+for handlers whose side effects are writes to the same database as the keys.
 :::
 
 ## A store that fails

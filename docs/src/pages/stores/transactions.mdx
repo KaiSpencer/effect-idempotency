@@ -1,0 +1,133 @@
+# Transactional mode [The handler's database writes and its stored response, committed together]
+
+`Idempotency.layerTransactional` runs the handler in a transaction of your
+`SqlClient`, and stores the response in that same transaction. The handler's
+writes and the stored response are then in the database together, or neither
+is:
+
+- A crash after the handler's writes and before the response is stored
+  cannot leave the writes done and the key unanswered, so a retry cannot do
+  them twice.
+- A handler that fails has its writes rolled back.
+- A request whose lock expired while it ran, and whose key another request
+  took, has its writes rolled back. Only one of the two commits.
+
+It keeps the keys in the same table as the [SQL store](/stores/sql), on
+PostgreSQL or SQLite.
+
+## Setup
+
+Use `layerTransactional` in place of `layer` and `IdempotencyStore.layerSql`.
+It takes the same options, and `table`. It needs no store: it reads and
+writes the table through the `SqlClient`.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Server.ts
+import { Effect, Layer, Redacted } from "effect";
+import { HttpApiBuilder } from "effect/http-api";
+import { Idempotency } from "effect-idempotency";
+import { Api, CurrentUser, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+import { PgClient } from "@effect/sql-pg";
+import { SqlClient } from "effect/sql";
+
+const PaymentsHandlers = HttpApiBuilder.group(
+  Api,
+  "payments",
+  Effect.fnUntraced(function* (handlers) {
+    const sql = yield* SqlClient.SqlClient;
+    return handlers.handle("create", ({ payload }) =>
+      Effect.gen(function* () {
+        const payment = { id: crypto.randomUUID(), amount: payload.amount };
+        // Part of the transaction: it commits with the stored response.
+        yield* sql`INSERT INTO payments ${sql.insert(payment)}`;
+        return payment;
+      }).pipe(Effect.orDie),
+    );
+  }),
+);
+
+const PaymentIdempotencyLive = Idempotency.layerTransactional(
+  PaymentIdempotency,
+  { scope: Effect.map(CurrentUser, (user) => user.id) },
+);
+
+const ApiLive = HttpApiBuilder.layer(Api).pipe(
+  Layer.provide(PaymentsHandlers),
+  Layer.provide(PaymentIdempotencyLive),
+  // One client, for the handlers and the middleware.
+  Layer.provide(
+    PgClient.layer({ url: Redacted.make("postgres://localhost:5432/app") }),
+  ),
+);
+```
+
+:::warning[One client for both]
+A transaction belongs to one `SqlClient`. Provide the middleware and the
+handlers with the same one, from one layer. A handler that writes through
+another client, such as a second `PgClient.layer(...)`, writes outside the
+transaction, and its writes are not rolled back.
+:::
+
+## How a request is answered
+
+The key is claimed first, on its own, and the claim commits before the
+handler runs. Then, in one transaction:
+
+| The handler                                     | The transaction | The key  | The request                |
+| ----------------------------------------------- | --------------- | -------- | -------------------------- |
+| Succeeds below 400, with a body in memory       | Commits         | Stored   | Gets the response          |
+| Fails, dies, or answers 400 or above            | Rolls back      | Released | Gets the failure or answer |
+| Succeeds with a body the transaction can't hold | Rolls back      | Released | Answers `500`              |
+| Succeeds, but another request has the key now   | Rolls back      | Theirs   | Answers `409`              |
+
+When the transaction cannot commit, or the response cannot be stored, the
+request answers `500` and the key is released. If a commit that reported a
+failure did commit, the stored response stays, and a retry gets it.
+
+### Other requests with the key
+
+The claim is visible as soon as it is made, so on PostgreSQL another request
+with the key is answered `409` while the handler runs, as with `layer`.
+
+SQLite, and PGlite, have one connection, which the transaction holds. There
+another request with the key waits for the transaction to end, and then gets
+the stored response, or runs the handler if the key was released.
+
+### A lock that expires
+
+A request still holds its key for `lockExpiry`. A retry that arrives after
+it takes the key and runs the handler alongside the first request, as with
+[`layer`](/behaviour/failures#a-process-that-dies). The difference is what
+is kept: the response is stored only by a request that still holds the key,
+in the same transaction as its writes. The first request to commit while
+holding the key wins. The other rolls back and answers `409`, and a retry
+then gets the stored response.
+
+## Limits
+
+- **Side effects outside the database are not rolled back.** A call to
+  another API, an email or a message sent by the handler happens whether the
+  transaction commits or not. It happens again when a retry runs the handler
+  after a rollback, or alongside a request whose lock expired.
+- **Only a response in memory can be stored in the transaction.** A
+  streamed body, a file, form data, or a body over `maxStoredBytes`, rolls
+  the transaction back and answers `500`. Use `layer` for endpoints that
+  stream their response.
+- **Changes made to the response after the handler** are stored after the
+  commit. A change the handler registers to be made just before the response
+  is sent, as `HttpApiBuilder.securitySetCookie` does, is stored the way
+  `layer` stores it, in a write of its own. If that write fails, the
+  response is still sent and the failure logged, and a replay lacks the
+  change.
+- **The transaction lasts as long as the handler.** It holds a connection,
+  and on PostgreSQL the rows the handler wrote stay locked until it ends.
+  Keep slow work, and calls to other services, out of a transactional
+  handler where you can.
+- **A middleware that opens a transaction** must run inside the idempotency
+  middleware, not around it, or the claim is part of that transaction and
+  other requests cannot see it.
+- PostgreSQL and SQLite only, as the [SQL store](/stores/sql#limits).

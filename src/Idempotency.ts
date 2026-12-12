@@ -20,19 +20,19 @@
  *
  * @module
  */
+import type { Exit } from "effect";
 import {
   ByteSize,
   Clock,
   Context,
   Duration,
   Effect,
-  Exit,
   FiberSet,
   Layer,
   Scope,
   Semaphore,
 } from "effect";
-import { Digest } from "effect/crypto";
+import { Digest, SecureRandom } from "effect/crypto";
 import {
   HttpEffect,
   type HttpRouter,
@@ -44,6 +44,7 @@ import {
   type HttpApiGroup,
   HttpApiMiddleware,
 } from "effect/http-api";
+import type { SqlClient } from "effect/sql";
 import {
   IdempotencyKeyInProgress,
   IdempotencyKeyInvalid,
@@ -51,11 +52,13 @@ import {
   IdempotencyKeyMissing,
 } from "./IdempotencyError.ts";
 import * as IdempotencyKey from "./IdempotencyKey.ts";
-import { IdempotencyStore } from "./IdempotencyStore.ts";
+import { IdempotencyStore, type SqlOptions } from "./IdempotencyStore.ts";
 import * as BufferedRequest from "./internal/bufferedRequest.ts";
+import * as Execution from "./internal/execution.ts";
 import * as Fingerprint from "./internal/fingerprint.ts";
 import * as StoredResponse from "./internal/storedResponse.ts";
 import * as StreamedResponse from "./internal/streamedResponse.ts";
+import * as Transactional from "./internal/transactional.ts";
 
 /** The errors every idempotency middleware declares. */
 export const errors = [
@@ -220,10 +223,32 @@ export const layer = <Id, Requires>(
   >,
   options: Options<Requires>,
 ): Layer.Layer<Id, never, IdempotencyStore> =>
+  make(
+    service,
+    options,
+    Effect.map(IdempotencyStore, (store): Execution.Execution => ({
+      store,
+      run: Execution.runPlain,
+    })),
+  );
+
+/**
+ * The middleware of {@link layer} and {@link layerTransactional}, which
+ * differ in how a claimed request runs its handler and first stores its
+ * response.
+ */
+const make = <Id, Requires, R>(
+  service: Context.Service<
+    Id,
+    HttpApiMiddleware.HttpApiMiddleware<never, Errors, Requires>
+  >,
+  options: Options<Requires>,
+  execution: Effect.Effect<Execution.Execution, never, R>,
+): Layer.Layer<Id, never, Exclude<R, Scope.Scope>> =>
   Layer.effect(
     service,
     Effect.gen(function* () {
-      const store = yield* IdempotencyStore;
+      const { store, run } = yield* execution;
       const digest = yield* Digest.Digest;
       const retention = Duration.fromInputUnsafe(
         options.retention ?? "24 hours",
@@ -357,26 +382,22 @@ export const layer = <Id, Requires>(
                 leaveHandlerScope("request", exit),
               );
 
-              const exit = yield* Effect.exit(
-                Effect.provideService(handler, Scope.Scope, handlerScope),
-              );
-              if (Exit.isFailure(exit)) {
+              const outcome = yield* run({
+                claim: result.claim,
+                handler: Effect.provideService(
+                  handler,
+                  Scope.Scope,
+                  handlerScope,
+                ),
+                maxStoredBytes,
+                retention,
+              });
+              if (outcome._tag === "Failed") {
                 yield* release;
-                return yield* Effect.failCause(exit.cause);
+                return yield* Effect.failCause(outcome.cause);
               }
-              const returned = exit.value;
-              // An error response is not stored either. `HttpApi` answers some
-              // request errors, such as an unsupported content type, with a
-              // response and not with a failure.
-              const kind: StoredResponse.Storable =
-                returned.status >= 400
-                  ? { _tag: "None" }
-                  : StoredResponse.storable(returned);
-              if (
-                kind._tag === "None" ||
-                (kind._tag === "Bytes" &&
-                  (kind.body?.length ?? 0) > maxStoredBytes)
-              ) {
+              const { kind, response: returned } = outcome;
+              if (kind._tag === "None") {
                 yield* release;
                 return returned;
               }
@@ -460,7 +481,7 @@ export const layer = <Id, Requires>(
                       ),
                     })
                   : undefined;
-              if (streamed === undefined) yield* write;
+              if (streamed === undefined && !outcome.stored) yield* write;
               const outgoing = streamed?.response ?? returned;
               sent.stored = outgoing;
               // Stores the response again if the handler's changes were made
@@ -489,3 +510,72 @@ export const layer = <Id, Requires>(
       );
     }),
   ).pipe(Layer.provide(Digest.layerWebCrypto));
+
+/** The options of {@link layerTransactional}. */
+export interface TransactionalOptions<Requires>
+  extends Options<Requires>, SqlOptions {}
+
+/**
+ * Provides an idempotency middleware declared with {@link Service} whose
+ * handler runs in a transaction of the `SqlClient`, and whose response is
+ * stored in that same transaction. A handler's writes to the database then
+ * commit together with its stored response, or not at all: a crash, a failed
+ * write or a lost key cannot leave the writes done and the key unanswered,
+ * nor the response stored and the writes undone.
+ *
+ * The keys are kept as `IdempotencyStore.layerSql` keeps them, in PostgreSQL
+ * or SQLite, in the table named by `table`. The middleware takes no
+ * `IdempotencyStore`: it reads and writes the table through the `SqlClient`
+ * it is provided with. Provide it with the very `SqlClient` the handlers
+ * use, as one layer: a transaction belongs to one client, and a write made
+ * through another is not part of it.
+ *
+ * It answers as {@link layer} does, with these differences:
+ *
+ * - The key is claimed before the transaction begins, and the claim commits
+ *   on its own, so that another request with the key gets
+ *   `IdempotencyKeyInProgress` while the handler runs. On a database with one
+ *   connection, as SQLite, that request waits for the transaction instead.
+ * - A handler that fails, dies or answers 400 or above has its writes rolled
+ *   back, and the key is released.
+ * - The response is stored before the transaction commits, and only if the
+ *   key is still this request's. If its lock expired and another request
+ *   took it, the transaction rolls back and the request fails with
+ *   `IdempotencyKeyInProgress`. A retry then gets what that request answers.
+ * - Only a response whose body is in memory, and of at most
+ *   `maxStoredBytes`, can be stored in the transaction. Any other success,
+ *   such as a streamed body, rolls back and dies, and its key is released.
+ * - A change the handler registers for its response, such as
+ *   `HttpApiBuilder.securitySetCookie`, is made after the commit, and stored
+ *   as {@link layer} stores it: if that write fails, a replay lacks it.
+ *
+ * What the handler does outside the database, such as calling another API or
+ * sending an email, is not undone by a rollback, and runs again on a retry.
+ *
+ * ```ts
+ * const PaymentIdempotencyLive = Idempotency.layerTransactional(
+ *   PaymentIdempotency,
+ *   { scope: Effect.map(CurrentUser, (user) => user.id) },
+ * )
+ *
+ * const ServerLive = HttpApiBuilder.layer(Api).pipe(
+ *   Layer.provide([PaymentsLive, PaymentIdempotencyLive]),
+ *   Layer.provide(PgClient.layer({ url })),
+ * )
+ * ```
+ */
+export const layerTransactional = <Id, Requires>(
+  service: Context.Service<
+    Id,
+    HttpApiMiddleware.HttpApiMiddleware<never, Errors, Requires>
+  >,
+  options: TransactionalOptions<Requires>,
+): Layer.Layer<Id, never, SqlClient.SqlClient> =>
+  make(
+    service,
+    options,
+    Effect.provide(
+      Transactional.make({ table: options.table }),
+      SecureRandom.layerWebCrypto,
+    ),
+  );
