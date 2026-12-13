@@ -1,8 +1,8 @@
-import { Effect, flow } from "effect";
+import { Effect, flow, Layer } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { HttpApiClient } from "effect/http-api";
-import { IdempotencyKey } from "effect-idempotency";
-import { Api } from "./Api.ts";
+import { IdempotencyClient } from "effect-idempotency";
+import { Api, PaymentIdempotency } from "./Api.ts";
 
 const pay = Effect.gen(function* () {
   const client = yield* HttpApiClient.make(Api, {
@@ -14,17 +14,22 @@ const pay = Effect.gen(function* () {
     ),
   });
 
-  // One key per operation. Send the same key again to retry it.
-  const key = IdempotencyKey.IdempotencyKey.make(crypto.randomUUID());
-  const request = {
-    headers: { "idempotency-key": key },
-    payload: { amount: 5 },
-  };
-
-  const first = yield* client.payments.create(request);
-  const retry = yield* client.payments.create(request);
-  // `retry` is the stored response: the same payment, charged once.
-  return { first, retry };
-}).pipe(Effect.provide(FetchHttpClient.layer));
+  // One key per operation, made by `run` and sent again on every retry.
+  return yield* IdempotencyClient.run((key) =>
+    client.payments.create({
+      headers: { "idempotency-key": key },
+      payload: { amount: 5 },
+    }),
+  );
+}).pipe(
+  Effect.provide(
+    Layer.merge(
+      FetchHttpClient.layer,
+      // The client half of the middleware: it tells `run` which calls the
+      // server protects, so only those are retried.
+      IdempotencyClient.layer(PaymentIdempotency),
+    ),
+  ),
+);
 
 Effect.runPromise(pay).then(console.log, console.error);

@@ -111,6 +111,13 @@ const PaymentsGroup = HttpApiGroup.make("payments")
       payload: HttpApiSchema.StreamUint8Array(),
       success: Payment,
     }).annotate(Idempotency.FingerprintBody, false),
+    // Bytes, charged their length: an upload a client can send again as it
+    // was.
+    HttpApiEndpoint.post("bytes", "/payments/bytes", {
+      headers,
+      payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      success: Payment,
+    }),
     HttpApiEndpoint.post("checkout", "/payments/checkout", {
       headers,
       success: Payment,
@@ -270,6 +277,9 @@ const PaymentsHandlers = HttpApiBuilder.group(
               ledger.charge,
             ),
           ),
+        )
+        .handle("bytes", ({ payload }) =>
+          Effect.orDie(ledger.charge(payload.length)),
         )
         .handle("upload", ({ payload }) =>
           Effect.orDie(
