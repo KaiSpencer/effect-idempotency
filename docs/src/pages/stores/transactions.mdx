@@ -90,8 +90,8 @@ The transaction commits only with the response stored in it.
 A response is stored as with `layer`: its status must be one the endpoint's
 `storeStatus` stores, below 400 by default, its body must be in memory and
 of at most `maxStoredBytes`, and the retention must be above zero. An error
-response that `storeStatus` stores, such as a `409` that says the order
-exists, commits with the handler's writes. A success that is not stored is
+response that `storeStatus` stores, such as a `402` that records a declined
+payment, commits with the handler's writes. A success that is not stored is
 never sent, since the writes it reports were undone: `unstorableResponse`
 does not apply here, and `"retain"` keeps nothing.
 
