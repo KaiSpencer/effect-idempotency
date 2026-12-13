@@ -142,3 +142,115 @@ describe("Fingerprint without the body", () => {
     }),
   );
 });
+
+describe("Fingerprint with extra headers", () => {
+  /** The fingerprint with the body and `names`, of a request with `headers`. */
+  const withHeaders = (
+    names: ReadonlyArray<string>,
+    headers: Record<string, string> = {},
+    body = true,
+    salt: ReadonlyArray<string> = ["alice", "k1"],
+  ) => {
+    const incoming = request({ headers });
+    return Effect.flatMap(
+      body ? Effect.orDie(incoming.arrayBuffer) : Effect.succeed(undefined),
+      (bytes) =>
+        Effect.provide(
+          Fingerprint.make(incoming, bytes, { headers: names, salt }),
+          Digest.layerWebCrypto,
+        ),
+    );
+  };
+
+  it.effect("is the plain fingerprint without any, as before the option", () =>
+    Effect.gen(function* () {
+      expect(yield* withHeaders([])).toBe(yield* fingerprint());
+      expect(yield* withHeaders([], {}, false)).toBe(yield* withoutBody());
+    }),
+  );
+
+  it.effect.each([true, false])(
+    "changes with a listed header's value, with the body or not (%p)",
+    (body) =>
+      Effect.gen(function* () {
+        expect(
+          yield* withHeaders(["x-tenant"], { "x-tenant": "acme" }, body),
+        ).not.toBe(
+          yield* withHeaders(["x-tenant"], { "x-tenant": "globex" }, body),
+        );
+      }),
+  );
+
+  it.effect("tells a missing header from an empty one", () =>
+    Effect.gen(function* () {
+      expect(yield* withHeaders(["x-tenant"])).not.toBe(
+        yield* withHeaders(["x-tenant"], { "x-tenant": "" }),
+      );
+    }),
+  );
+
+  it.effect("tells values that run into each other apart", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* withHeaders(["x-a", "x-b"], { "x-a": "1", "x-b": "23" }),
+      ).not.toBe(
+        yield* withHeaders(["x-a", "x-b"], { "x-a": "12", "x-b": "3" }),
+      );
+    }),
+  );
+
+  it.effect("does not change with a header that is not listed", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* withHeaders(["x-tenant"], { "x-tenant": "a", "x-trace": "1" }),
+      ).toBe(
+        yield* withHeaders(["x-tenant"], { "x-tenant": "a", "x-trace": "2" }),
+      );
+    }),
+  );
+
+  it.effect("does not hold the values as they were sent", () =>
+    Effect.gen(function* () {
+      const value = "tenant-7f3a9c";
+      const made = yield* withHeaders(["x-tenant"], { "x-tenant": value });
+      expect(made).not.toContain(value);
+      expect(made).not.toContain("x-tenant");
+      expect(made).toMatch(/ extra-headers [0-9a-f]{64}$/);
+    }),
+  );
+
+  it.effect("hashes a value outside ASCII without losing it", () =>
+    Effect.gen(function* () {
+      // `Headers` refuses characters past U+00FF, so these are Latin-1.
+      expect(yield* withHeaders(["x-name"], { "x-name": "café" })).not.toBe(
+        yield* withHeaders(["x-name"], { "x-name": "cafe" }),
+      );
+    }),
+  );
+
+  it.effect(
+    "hashes a value with the scope and key, so equal values differ across keys",
+    () =>
+      Effect.gen(function* () {
+        const headers = { "x-tenant": "acme" };
+        expect(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k1"]),
+        ).not.toBe(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k2"]),
+        );
+        expect(
+          yield* withHeaders(["x-tenant"], headers, true, ["alice", "k1"]),
+        ).not.toBe(
+          yield* withHeaders(["x-tenant"], headers, true, ["bob", "k1"]),
+        );
+      }),
+  );
+
+  it.effect("ignores the salt without extra headers", () =>
+    Effect.gen(function* () {
+      expect(yield* withHeaders([], {}, true, ["bob", "k9"])).toBe(
+        yield* fingerprint(),
+      );
+    }),
+  );
+});

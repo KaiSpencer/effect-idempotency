@@ -115,6 +115,13 @@ const encode = Schema.encodeEffect(Response);
 const decode = Schema.decodeUnknownEffect(Response);
 ```
 
+A store that writes the response down with this schema keeps every field,
+including `notStored`, which the middleware writes under
+`unstorableResponse: "retain"`. A store that copies the fields by hand must
+copy `notStored` too. One that drops it still never replays a success the
+middleware did not store: the rest of that record is the `410` problem, which
+it then replays as a plain response, without the typed error on the server.
+
 The key and the fingerprint are branded strings, so a store cannot be handed a
 key the middleware has not checked.
 

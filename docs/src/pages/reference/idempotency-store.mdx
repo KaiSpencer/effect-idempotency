@@ -116,10 +116,17 @@ A response as the store keeps it, as a schema.
 | `headers`    | `Record<string, string>` | The response headers.                     |
 | `cookies`    | `ReadonlyArray<string>`  | One `Set-Cookie` header value per cookie. |
 | `body`       | `Uint8Array`, optional   | Absent for a response without a body.     |
+| `notStored`  | object, optional         | Present when the response was not stored. |
 
 It is a schema so that a store outside the process can write it down:
 `Schema.toCodecJson(StoredResponse)` encodes it as JSON, with the body in
 base64.
+
+`notStored` is `{ status, reason }`: the status of the response that was sent,
+and why it was not stored, `"TooLarge"` or `"Unsupported"`. The middleware
+writes it only under `unstorableResponse: "retain"`, and then the rest of the
+record is the `410` problem a retry is answered with, not the response. See
+[Keeping the key of a response that is not stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 
 ## Fingerprint
 

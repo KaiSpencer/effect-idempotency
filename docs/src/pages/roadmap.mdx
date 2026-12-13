@@ -9,6 +9,27 @@
 - Streamed responses, stream and multipart payloads, a size limit for stored
   responses, and `Idempotency.FingerprintBody` to leave a body out of the
   fingerprint. See [Streams and uploads](/behaviour/streams).
+- Metrics and spans for replays, conflicts, stored and unstored responses,
+  store calls and expired locks, `IdempotencyMetrics`. See
+  [Metrics and tracing](/behaviour/observability).
+- `unstorableResponse: "retain"`, to keep the key of a success whose response
+  is not stored. See
+  [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
+- The client, `IdempotencyClient.run` and `IdempotencyClient.layer`: one key
+  per operation, kept across retries, which retry `IdempotencyKeyInProgress`
+  or a lost answer with backoff, and only on a protected endpoint with a body
+  that can be sent again. See [Retrying from a client](/client).
+- Per-endpoint options: annotations that set, for one endpoint or a group, an
+  optional key, the retention, the lock expiry, the size limit, headers in the
+  fingerprint and which statuses are stored. See
+  [Per-endpoint options](/behaviour/endpoint-options).
+- A transactional mode, `Idempotency.layerTransactional`: the handler's
+  writes and its stored response commit in one `SqlClient` transaction. See
+  [Transactional mode](/stores/transactions).
+
+Version 0.1.0 has the server middleware, the memory store, the SQL store on
+PostgreSQL or SQLite, and streamed responses and payloads. The rest of this
+list is in the repository and in no published version.
 
 The package is in development, on `0.x`: a breaking change is a minor version.
 Releases are listed in the
@@ -16,13 +37,8 @@ Releases are listed in the
 
 ## Planned
 
-1. **Client middleware.** The generated client creates one key per call and
-   keeps it across `Effect.retry`. A `409` is treated as retriable.
-2. **Per-endpoint options.** An optional key, the request fields that make up
-   the fingerprint, and a size limit per endpoint.
-3. **Transactional mode.** The key's completion is written in the same
-   `SqlClient` transaction as the handler's own writes, so a crash cannot
-   leave the side effect done and the key unrecorded.
+1. **More stores.** Stores for other databases, checked by the same contract
+   tests as the stores there are.
 
 ## Later
 

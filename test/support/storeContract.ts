@@ -403,6 +403,45 @@ export const storeContract = (
         });
       }));
 
+    // What the middleware stores under `unstorableResponse: "retain"`.
+    test("gives back the record of a response that was not stored", () =>
+      Effect.gen(function* () {
+        const store = yield* IdempotencyStore.IdempotencyStore;
+        const record = (
+          reason: "TooLarge" | "Unsupported",
+        ): IdempotencyStore.StoredResponse => ({
+          status: 410,
+          headers: { "content-type": "application/problem+json" },
+          cookies: [],
+          body: new Uint8Array([123, 125]),
+          notStored: { status: 201, reason },
+        });
+        yield* store.complete(
+          yield* claimed("large"),
+          record("TooLarge"),
+          retention,
+        );
+        yield* store.complete(
+          yield* claimed("file"),
+          record("Unsupported"),
+          retention,
+        );
+        expect(yield* claim("large")).toEqual({
+          _tag: "Completed",
+          fingerprint: IdempotencyStore.Fingerprint.make("fingerprint"),
+          response: record("TooLarge"),
+        });
+        expect(yield* claim("file")).toMatchObject({
+          response: { notStored: { status: 201, reason: "Unsupported" } },
+        });
+        // A response that was stored has no such record.
+        yield* store.complete(yield* claimed("stored"), response, retention);
+        const stored = yield* claim("stored");
+        expect(
+          stored._tag === "Completed" ? stored.response : stored,
+        ).not.toHaveProperty("notStored");
+      }));
+
     test("keeps a response without a body apart from one with an empty body", () =>
       Effect.gen(function* () {
         const store = yield* IdempotencyStore.IdempotencyStore;

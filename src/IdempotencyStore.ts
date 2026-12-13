@@ -41,6 +41,24 @@ export const StoredResponse = Schema.Struct({
   cookies: Schema.Array(Schema.String),
   /** Absent for a response without a body. */
   body: Schema.optional(Schema.Uint8Array),
+  /**
+   * Present when the request succeeded but its response was not stored, which
+   * the middleware records only when its `unstorableResponse` option is
+   * `"retain"`. The rest of the record is then the
+   * `IdempotencyKeyResponseUnavailable` problem, never the response itself, so
+   * a reader that does not know this field replays that problem.
+   */
+  notStored: Schema.optional(
+    Schema.Struct({
+      /** The status of the response that was sent. */
+      status: Schema.Int,
+      /**
+       * Why it was not stored: its body was over `maxStoredBytes`
+       * (`"TooLarge"`), or was a file or form data (`"Unsupported"`).
+       */
+      reason: Schema.Literals(["TooLarge", "Unsupported"]),
+    }),
+  ),
 });
 
 /** The type of a {@link StoredResponse}. */

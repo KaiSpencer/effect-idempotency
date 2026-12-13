@@ -13,6 +13,7 @@ import {
 import { serve } from "./bunServer.ts";
 import { idempotencyScenarios } from "./scenarios.ts";
 import { sharedStoreScenarios } from "./sharedStoreScenarios.ts";
+import { unstorableScenarios } from "./unstorableScenarios.ts";
 
 reportMissingSqlServers();
 
@@ -20,6 +21,11 @@ for (const backend of backends) {
   idempotencyScenarios(
     `Bun.serve with layerSql on ${backend.name}`,
     serve(layerSqlOn(backend)),
+  );
+  unstorableScenarios(
+    `Bun.serve with layerSql on ${backend.name}`,
+    (options) => serve(layerSqlOn(backend), options),
+    backend.timeout,
   );
 
   sharedStoreScenarios(

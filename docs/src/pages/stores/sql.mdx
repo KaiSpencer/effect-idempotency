@@ -203,6 +203,9 @@ A middleware that wraps the request in a transaction must run inside the
 idempotency middleware, not around it.
 :::
 
+To commit the handler's own writes together with its stored response, use
+[transactional mode](/stores/transactions) instead of `layerSql`.
+
 ## Limits
 
 - SQL Server is not supported. MariaDB speaks MySQL's dialect but is not

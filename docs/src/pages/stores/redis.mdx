@@ -134,6 +134,7 @@ decides when it removes a key nobody will read again.
   runs the handler again. Turn on `appendonly` for the first; the second is
   how Redis replication works.
 - **No transactions.** The store's writes are not part of the handler's
-  database transaction.
+  database transaction: [transactional mode](/stores/transactions) needs the
+  SQL store.
 - If Redis is down, so is every endpoint that carries the middleware: see
   [A store that fails](/behaviour/failures#a-store-that-fails).

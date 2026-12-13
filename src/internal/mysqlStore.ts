@@ -111,13 +111,28 @@ export const statements = (
       );
     },
 
-    complete: (claim, response, expiresAt, now) =>
-      atomically(sql`
-        UPDATE ${table}
-        SET response = ${response}, expires_at = ${expiresAt}
-        WHERE id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
-          AND (response IS NULL OR expires_at > ${now})
-      `),
+    // The owned row is read, locked, before it is written: the number of
+    // rows an update reports depends on the client's `FOUND_ROWS` flag, and
+    // without it an update that changes nothing reports none.
+    complete: (claim, response, expiresAt, now) => {
+      const owned = sql`
+        id = ${id(claim.scope, claim.key)} AND token = ${claim.token}
+        AND (response IS NULL OR expires_at > ${now})
+      `;
+      return atomically(
+        Effect.gen(function* () {
+          const rows =
+            yield* sql`SELECT 1 AS owned FROM ${table} WHERE ${owned} FOR UPDATE`;
+          if (rows.length === 0) return false;
+          yield* sql`
+            UPDATE ${table}
+            SET response = ${response}, expires_at = ${expiresAt}
+            WHERE ${owned}
+          `;
+          return true;
+        }),
+      );
+    },
 
     release: (claim) =>
       atomically(sql`

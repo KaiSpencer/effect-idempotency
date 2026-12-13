@@ -7,15 +7,16 @@ behaviour where Stripe documents one.
 
 ## The answers
 
-| Request                                    | Answer                                                | Error                                                             |
-| ------------------------------------------ | ----------------------------------------------------- | ----------------------------------------------------------------- |
-| No key                                     | `400`                                                 | [`IdempotencyKeyMissing`](/errors#idempotency-key-missing)        |
-| A key that is not valid                    | `400`                                                 | [`IdempotencyKeyInvalid`](/errors#idempotency-key-invalid)        |
-| A new key                                  | The handler runs                                      |                                                                   |
-| A key used before with a different request | `422`                                                 | [`IdempotencyKeyMismatch`](/errors#idempotency-key-mismatch)      |
-| A key whose first request is still running | `409`                                                 | [`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress) |
-| A key whose first request succeeded        | The stored response, with `Idempotent-Replayed: true` |                                                                   |
-| A key whose first request did not succeed  | The handler runs again                                |                                                                   |
+| Request                                                                     | Answer                                                | Error                                                                               |
+| --------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| No key                                                                      | `400`                                                 | [`IdempotencyKeyMissing`](/errors#idempotency-key-missing)                          |
+| A key that is not valid                                                     | `400`                                                 | [`IdempotencyKeyInvalid`](/errors#idempotency-key-invalid)                          |
+| A new key                                                                   | The handler runs                                      |                                                                                     |
+| A key used before with a different request                                  | `422`                                                 | [`IdempotencyKeyMismatch`](/errors#idempotency-key-mismatch)                        |
+| A key whose first request is still running                                  | `409`                                                 | [`IdempotencyKeyInProgress`](/errors#idempotency-key-in-progress)                   |
+| A key whose first request succeeded                                         | The stored response, with `Idempotent-Replayed: true` |                                                                                     |
+| A key whose first request succeeded, its response kept out under `"retain"` | `410`                                                 | [`IdempotencyKeyResponseUnavailable`](/errors#idempotency-key-response-unavailable) |
+| A key whose first request did not succeed                                   | The handler runs again                                |                                                                                     |
 
 A request succeeded when its handler answered with a status below `400`.
 [What is stored](/behaviour/stored-responses) says exactly which responses are

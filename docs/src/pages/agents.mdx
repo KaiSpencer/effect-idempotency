@@ -61,12 +61,16 @@ the page that explains it.
 6. **Provide an `IdempotencyStore`.** `layerMemory` for tests and one process,
    `layerSql()` otherwise. See [Choosing a store](/stores).
 7. **Make one key per operation, outside any retry.** A new key is a new
-   operation. See [Errors](/errors#handling-them-in-a-client).
+   operation. Use `IdempotencyClient.run`, which makes the key once and
+   retries only what is safe, with `IdempotencyClient.layer` provided where
+   the typed client is made. See [Retrying from a client](/client).
 8. **A handler that fails runs again on the next request.** Only a response
    below `400` is stored. See
    [What is stored](/behaviour/stored-responses#what-is-not-stored).
 9. **A transaction middleware goes inside the idempotency middleware.** See
    [SQL store](/stores/sql#transactions).
 
-The client middleware does not exist yet: see the [roadmap](/roadmap). Do
-not import it.
+Version 0.1.0, the latest published, has neither `IdempotencyClient`,
+`IdempotencyStore.layerRedis`, MySQL in `IdempotencyStore.layerSql`, nor
+`Idempotency.layerTransactional`. On 0.1.0, do not import them: send the key
+by hand, and keep to the memory, PostgreSQL and SQLite stores.

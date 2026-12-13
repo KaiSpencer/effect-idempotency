@@ -3,13 +3,17 @@ import { Card, Cards } from "vocs";
 # effect-idempotency [Idempotency-Key handling for Effect's HttpApi]
 
 `effect-idempotency` is a server middleware for [Effect](https://effect.website)'s
-`HttpApi`. An endpoint that carries it runs once per `Idempotency-Key`, and
-every retry with the same key gets the first response back.
+`HttpApi`, and a client for it. An endpoint that carries the middleware runs
+once per `Idempotency-Key`, and every retry with the same key gets the first
+response back. The client makes one key per operation and sends it again on
+every retry that is safe.
 
 :::warning[In development]
-The server middleware works and is tested, with a store in memory, a store in
-PostgreSQL, MySQL or SQLite, and a store in Redis. The client middleware is
-not written. See the [roadmap](/roadmap).
+Version 0.1.0 has the server middleware, a store in memory and a store in
+PostgreSQL or SQLite. The client, `IdempotencyClient`, the Redis store, MySQL
+in the SQL store and the transactional mode are in the
+[repository](https://github.com/KaiSpencer/effect-idempotency) but in no
+published version. See the [roadmap](/roadmap).
 :::
 
 ## Why
@@ -49,7 +53,8 @@ const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
 ```
 
 [Getting started](/getting-started) builds the whole example: the API, the
-server and a client that retries.
+server and a client that retries. [Retrying from a client](/client) says what
+the client retries, and what it does not.
 
 ## What a client sees
 
@@ -82,7 +87,7 @@ The header and status codes follow the IETF draft
   />
   <Card
     title="Stores"
-    description="Keep the keys in memory, in PostgreSQL or SQLite, or in a store of your own."
+    description="Keep the keys in memory, in PostgreSQL, MySQL or SQLite, in Redis, or in a store of your own."
     to="/stores"
   />
   <Card

@@ -1,16 +1,17 @@
-# Errors [The four problems the middleware answers with]
+# Errors [The five problems the middleware answers with]
 
 Errors are `application/problem+json`
 ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)). Each is a schema in
 `IdempotencyError`, so an endpoint that carries the middleware documents them
 in OpenAPI, and a generated client receives them in its error channel.
 
-| Error                                                      | Status | When                                              |
-| ---------------------------------------------------------- | ------ | ------------------------------------------------- |
-| [`IdempotencyKeyMissing`](#idempotency-key-missing)        | `400`  | The request has no `Idempotency-Key` header.      |
-| [`IdempotencyKeyInvalid`](#idempotency-key-invalid)        | `400`  | The header is not a valid key.                    |
-| [`IdempotencyKeyMismatch`](#idempotency-key-mismatch)      | `422`  | The key was first used with a different request.  |
-| [`IdempotencyKeyInProgress`](#idempotency-key-in-progress) | `409`  | The first request with this key is still running. |
+| Error                                                                        | Status | When                                                                     |
+| ---------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------ |
+| [`IdempotencyKeyMissing`](#idempotency-key-missing)                          | `400`  | The request has no `Idempotency-Key` header.                             |
+| [`IdempotencyKeyInvalid`](#idempotency-key-invalid)                          | `400`  | The header is not a valid key.                                           |
+| [`IdempotencyKeyMismatch`](#idempotency-key-mismatch)                        | `422`  | The key was first used with a different request.                         |
+| [`IdempotencyKeyInProgress`](#idempotency-key-in-progress)                   | `409`  | The first request with this key is still running.                        |
+| [`IdempotencyKeyResponseUnavailable`](#idempotency-key-response-unavailable) | `410`  | The first request with this key succeeded, but its response is not kept. |
 
 ## The response body
 
@@ -62,10 +63,27 @@ response was not stored, because it failed, was over `maxStoredBytes`, or was
 a stream given up after its client left, the retry runs the handler again: see
 [What is stored](/behaviour/stored-responses#what-is-not-stored).
 
+## Idempotency key response unavailable
+
+`410`, `IdempotencyKeyResponseUnavailable`. The first request with this key
+succeeded, and its side effects happened, but its response was not stored: it
+was over `maxStoredBytes`, or its body was a file or form data. It cannot be
+sent again, and the handler does not run again.
+
+Only a middleware with `unstorableResponse: "retain"` answers it, for the
+`retention` of the key. A different request with the key is still answered
+`422`, and one sent while the first is running `409`. See
+[Keeping the key of a response that is not stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
+
+**Fix:** do not retry with this key: retrying cannot bring the response back.
+Read the result another way, such as a `GET` of what the request created, or
+raise `maxStoredBytes` on the server.
+
 ## Handling them in a client
 
-A generated client fails with these errors as typed values, so a `409` can be
-retried by its tag:
+A generated client fails with these errors as typed values.
+[`IdempotencyClient.run`](/client) retries a `409` with the same key, and
+returns the others. By hand, a `409` can be retried by its tag:
 
 ```ts twoslash
 // @filename: Api.ts
@@ -94,3 +112,4 @@ const pay = Effect.gen(function* () {
 ```
 
 The key is made once, outside the retry, so every attempt sends the same one.
+A key made inside it would be a new key per attempt, and a new operation.

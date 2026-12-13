@@ -2,11 +2,13 @@
 
 `Idempotency-Key` handling for [Effect](https://effect.website)'s `HttpApi`: a
 server middleware that makes a retried request return the first response, and
-a client middleware that sends the same key on every retry.
+a client that sends the same key on every retry.
 
-> **Status: in development.** The server middleware works and is tested, with
-> a store in memory, a store in PostgreSQL, MySQL or SQLite, and a store in
-> Redis. The client middleware is not written yet.
+> **Status: in development.** Version 0.1.0 has the server middleware, a store
+> in memory and a store in PostgreSQL or SQLite. The client
+> (`IdempotencyClient`), the Redis store, MySQL in the SQL store and the
+> transactional mode are in this repository, but in no published version: on
+> 0.1.0, send the key by hand.
 
 **[Read the documentation](https://effect-idempotency.vercel.app)**
 
@@ -55,8 +57,29 @@ const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
 
 A retry with the same key and the same request now gets the first response
 back, with `Idempotent-Replayed: true`.
+
+On the client, `IdempotencyClient.run` makes one key for the operation and
+sends it again on every retry. It retries `IdempotencyKeyInProgress` (`409`)
+and a lost answer with backoff, and only on an endpoint the middleware
+protects:
+
+```ts
+const pay = Effect.gen(function* () {
+  const client = yield* HttpApiClient.make(Api);
+  return yield* IdempotencyClient.run((key) =>
+    client.payments.create({
+      headers: { "idempotency-key": key },
+      payload: { amount: 5 },
+    }),
+  );
+  // The client half of the middleware, where the client is made.
+}).pipe(Effect.provide(IdempotencyClient.layer(PaymentIdempotency)));
+```
+
 [Getting started](https://effect-idempotency.vercel.app/getting-started) has
 the whole program: the API, the server and a client that retries.
+[Retrying from a client](https://effect-idempotency.vercel.app/client) says
+what is retried and what is not.
 
 ## Streams and uploads
 
@@ -76,8 +99,31 @@ the whole program: the API, the server and a client that retries.
 - **The size limit**, `maxStoredBytes`, is 1 MiB by default. A larger
   response is sent whole but not stored, and its key is released, so a retry
   runs the handler again.
+- **Keeping the key instead**: with `unstorableResponse: "retain"`, a request
+  that succeeded with a response too large to store, or with a file or form
+  data body, keeps its key for the retention. A retry gets `410` and the
+  handler does not run again.
 
 [Streams and uploads](https://effect-idempotency.vercel.app/behaviour/streams)
+has the details.
+
+## Per-endpoint options
+
+The options of `Idempotency.layer` are defaults. An endpoint or a group
+replaces any of them with an annotation: `RequireKey` (an optional key),
+`Retention`, `LockExpiry`, `MaxStoredBytes`, `FingerprintBody`,
+`FingerprintHeaders` (headers whose hashed values join the fingerprint),
+`StoreStatus` (which statuses are stored) and `UnstorableResponse`. The endpoint's annotation wins,
+then the group's, then the layer's option.
+
+```ts
+HttpApiEndpoint.post("create", "/payments", { ... })
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.Retention, "7 days")
+  .annotate(Idempotency.FingerprintHeaders, ["api-version"]);
+```
+
+[Per-endpoint options](https://effect-idempotency.vercel.app/behaviour/endpoint-options)
 has the details.
 
 ## Documentation
@@ -89,6 +135,13 @@ has the details.
   a process goes away.
 - [Stores](https://effect-idempotency.vercel.app/stores): memory,
   PostgreSQL, MySQL or SQLite, Redis, or a store of your own.
+- [Transactional mode](https://effect-idempotency.vercel.app/stores/transactions):
+  commit a handler's database writes and its stored response together.
+- [Metrics and tracing](https://effect-idempotency.vercel.app/behaviour/observability):
+  replays, conflicts, unstored responses and store latency, as Effect metrics
+  and spans.
+- [Retrying from a client](https://effect-idempotency.vercel.app/client): one
+  key per operation, and which failures are retried.
 - [Reference](https://effect-idempotency.vercel.app/reference/idempotency):
   every export.
 - [Roadmap](https://effect-idempotency.vercel.app/roadmap): what comes next.
@@ -124,7 +177,14 @@ request. Send a new key for a new request.
 ### Idempotency key in progress
 
 `409`, `IdempotencyKeyInProgress`. The first request with this key is still
-running. Retry after a short wait.
+running. Retry after a short wait. `IdempotencyClient.run` does.
+
+### Idempotency key response unavailable
+
+`410`, `IdempotencyKeyResponseUnavailable`. The first request with this key
+succeeded, but its response was not stored, so it cannot be sent again, and
+the handler does not run again. Only a middleware with
+`unstorableResponse: "retain"` answers it. Do not retry with this key.
 
 ## Development
 

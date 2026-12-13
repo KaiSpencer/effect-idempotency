@@ -15,7 +15,7 @@ const baseUrl =
 export default defineConfig({
   title: "effect-idempotency",
   description:
-    "Idempotency-Key handling for Effect's HttpApi: a server middleware that makes a retried request return the first response.",
+    "Idempotency-Key handling for Effect's HttpApi: a server middleware that makes a retried request return the first response, and a client that sends one key per operation.",
   baseUrl,
 
   // Pages are built as static files. The MCP server and the social preview
@@ -96,8 +96,10 @@ export default defineConfig({
         { text: "Scope", link: "/behaviour/scope" },
         { text: "What is stored", link: "/behaviour/stored-responses" },
         { text: "Streams and uploads", link: "/behaviour/streams" },
+        { text: "Per-endpoint options", link: "/behaviour/endpoint-options" },
         { text: "Disconnects and failures", link: "/behaviour/failures" },
         { text: "Limits", link: "/behaviour/limits" },
+        { text: "Metrics and tracing", link: "/behaviour/observability" },
       ],
     },
     {
@@ -107,16 +109,20 @@ export default defineConfig({
         { text: "Memory", link: "/stores/memory" },
         { text: "SQL", link: "/stores/sql" },
         { text: "Redis", link: "/stores/redis" },
+        { text: "Transactional mode", link: "/stores/transactions" },
         { text: "Writing a store", link: "/stores/custom" },
       ],
     },
+    { text: "Retrying from a client", link: "/client" },
     { text: "Errors", link: "/errors" },
     {
       text: "Reference",
       items: [
         { text: "Idempotency", link: "/reference/idempotency" },
+        { text: "IdempotencyClient", link: "/reference/idempotency-client" },
         { text: "IdempotencyKey", link: "/reference/idempotency-key" },
         { text: "IdempotencyStore", link: "/reference/idempotency-store" },
+        { text: "IdempotencyMetrics", link: "/reference/idempotency-metrics" },
         { text: "IdempotencyError", link: "/reference/idempotency-error" },
       ],
     },
@@ -128,8 +134,8 @@ export default defineConfig({
 function isGuide(path: string | undefined): boolean {
   return (
     path !== undefined &&
-    ["/getting-started", "/behaviour", "/stores", "/errors"].some((prefix) =>
-      path.startsWith(prefix),
+    ["/getting-started", "/behaviour", "/stores", "/client", "/errors"].some(
+      (prefix) => path.startsWith(prefix),
     )
   );
 }

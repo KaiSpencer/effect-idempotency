@@ -7,6 +7,9 @@
 - A response over `maxStoredBytes`, 1 MiB by default, is sent but not stored,
   so a retry runs the handler again.
 - A response whose body is a file or form data is sent but not stored either.
+- With `unstorableResponse: "retain"`, the key of either is kept instead, and
+  a retry is answered `410` without running the handler: see
+  [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 - A streamed response is stored once it has ended. Until then a retry is
   answered `409`.
 - A request payload that is a stream or a multipart upload is read whole
@@ -36,10 +39,19 @@ Two `Idempotency-Key` headers are refused, because they arrive joined by a
 comma and which key was meant cannot be told. See
 [The key](/behaviour/key#quoted-and-bare).
 
+## Settings per endpoint, not per API
+
+An annotation on an endpoint or a group changes its settings, but one on the
+`HttpApi` itself is not read. Give an API-wide value to `Idempotency.layer`.
+See [Per-endpoint options](/behaviour/endpoint-options#which-value-wins).
+
 ## Store limits
 
 Each store has limits of its own:
 
 - [Memory](/stores/memory#limits): one process, lost on restart, no size
   limit.
-- [SQL](/stores/sql#limits): PostgreSQL and SQLite only.
+- [SQL](/stores/sql#limits): PostgreSQL, MySQL 8.0 or later, and SQLite
+  only.
+- [Redis](/stores/redis#limits): as durable as Redis is, and not part of a
+  database transaction.
