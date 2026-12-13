@@ -4,22 +4,24 @@
 import { Idempotency } from "effect-idempotency";
 ```
 
-| Export                                | Kind       | What it is                                             |
-| ------------------------------------- | ---------- | ------------------------------------------------------ |
-| [`Service`](#service)                 | Function   | Declares an idempotency middleware class.              |
-| [`layer`](#layer)                     | Function   | Provides a middleware declared with `Service`.         |
-| [`Options`](#options)                 | Interface  | The options of `layer`.                                |
-| [`FingerprintBody`](#fingerprintbody) | Annotation | Whether an endpoint's body is part of its fingerprint. |
-| [`RequireKey`](#annotations)          | Annotation | Whether an endpoint's requests must carry a key.       |
-| [`Retention`](#annotations)           | Annotation | An endpoint's `retention`.                             |
-| [`LockExpiry`](#annotations)          | Annotation | An endpoint's `lockExpiry`.                            |
-| [`MaxStoredBytes`](#annotations)      | Annotation | An endpoint's `maxStoredBytes`.                        |
-| [`FingerprintHeaders`](#annotations)  | Annotation | Request headers that are part of the fingerprint.      |
-| [`StoreStatus`](#annotations)         | Annotation | Which statuses of a returned response are stored.      |
-| [`UnstorableResponse`](#annotations)  | Annotation | An endpoint's `unstorableResponse`.                    |
-| [`errors`](#errors)                   | Constant   | The errors every idempotency middleware declares.      |
-| [`Errors`](#errors)                   | Type       | The type of `errors`.                                  |
-| [`replayedHeader`](#replayedheader)   | Constant   | The header a replayed response carries.                |
+| Export                                          | Kind       | What it is                                                     |
+| ----------------------------------------------- | ---------- | -------------------------------------------------------------- |
+| [`Service`](#service)                           | Function   | Declares an idempotency middleware class.                      |
+| [`layer`](#layer)                               | Function   | Provides a middleware declared with `Service`.                 |
+| [`Options`](#options)                           | Interface  | The options of `layer`.                                        |
+| [`layerTransactional`](#layertransactional)     | Function   | Provides a middleware whose handler runs in a SQL transaction. |
+| [`TransactionalOptions`](#transactionaloptions) | Interface  | The options of `layerTransactional`.                           |
+| [`FingerprintBody`](#fingerprintbody)           | Annotation | Whether an endpoint's body is part of its fingerprint.         |
+| [`RequireKey`](#annotations)                    | Annotation | Whether an endpoint's requests must carry a key.               |
+| [`Retention`](#annotations)                     | Annotation | An endpoint's `retention`.                                     |
+| [`LockExpiry`](#annotations)                    | Annotation | An endpoint's `lockExpiry`.                                    |
+| [`MaxStoredBytes`](#annotations)                | Annotation | An endpoint's `maxStoredBytes`.                                |
+| [`FingerprintHeaders`](#annotations)            | Annotation | Request headers that are part of the fingerprint.              |
+| [`StoreStatus`](#annotations)                   | Annotation | Which statuses of a returned response are stored.              |
+| [`UnstorableResponse`](#annotations)            | Annotation | An endpoint's `unstorableResponse`.                            |
+| [`errors`](#errors)                             | Constant   | The errors every idempotency middleware declares.              |
+| [`Errors`](#errors)                             | Type       | The type of `errors`.                                          |
+| [`replayedHeader`](#replayedheader)             | Constant   | The header a replayed response carries.                        |
 
 ## Service
 
@@ -146,6 +148,58 @@ that does not parse or a header name with a space.
 A `Duration.Input` is, for example, a `Duration`, a number of milliseconds, or
 a string such as `"30 seconds"`. A `ByteSize.Input` is, for example, a number
 of bytes, or a string such as `"512 KiB"` or `"10 MiB"`.
+
+## layerTransactional
+
+Provides an idempotency middleware declared with [`Service`](#service) whose
+handler runs in a transaction of the `SqlClient`, with its response stored in
+that same transaction. The result is a layer that requires a `SqlClient` of
+PostgreSQL or SQLite, and no `IdempotencyStore`.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Server.ts
+import { Effect } from "effect";
+import { Idempotency } from "effect-idempotency";
+import { CurrentUser, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const PaymentIdempotencyLive = Idempotency.layerTransactional(
+  //  ^?
+  PaymentIdempotency,
+  { scope: Effect.map(CurrentUser, (user) => user.id) },
+);
+```
+
+**Arguments**
+
+| Argument  | Type                                            | Description                                   |
+| --------- | ----------------------------------------------- | --------------------------------------------- |
+| `service` | A class from `Service`                          | The middleware to provide.                    |
+| `options` | [`TransactionalOptions`](#transactionaloptions) | The options of `layer`, and the table's name. |
+
+**Returns** `Layer.Layer<Id, never, SqlClient.SqlClient>`, where `Id` is the
+middleware class.
+
+Provide it with the same `SqlClient` as the handlers. The transaction commits
+only with the response stored in it. A handler that fails, or whose response
+is not stored, has its writes rolled back. A response of 400 or above that is
+not stored is still sent, but a success that is not stored answers `500`
+instead, whatever `unstorableResponse` says. A request that lost its key to
+another after its lock expired is rolled back and answers `409`. The
+annotations of [per-endpoint options](/behaviour/endpoint-options) apply as
+they do to `layer`. [Transactional mode](/stores/transactions) has the
+details and the limits.
+
+## TransactionalOptions
+
+The options of [`layerTransactional`](#layertransactional): every option of
+[`Options`](#options), and:
+
+| Option  | Type     | Default                | Description                                                                 |
+| ------- | -------- | ---------------------- | --------------------------------------------------------------------------- |
+| `table` | `string` | `"effect_idempotency"` | The table the keys are kept in, as for [`layerSql`](/stores/sql#the-table). |
 
 ## FingerprintBody
 

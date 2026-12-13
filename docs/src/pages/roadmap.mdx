@@ -24,6 +24,9 @@
   fingerprint, which statuses are stored, and whether the key of an unstored
   response is kept. See
   [Per-endpoint options](/behaviour/endpoint-options).
+- A transactional mode, `Idempotency.layerTransactional`: the handler's
+  writes and its stored response commit in one `SqlClient` transaction. See
+  [Transactional mode](/stores/transactions).
 
 The package is in development, on `0.x`: a breaking change is a minor version.
 Releases are listed in the
@@ -33,9 +36,6 @@ Releases are listed in the
 
 1. **More stores.** A layer for Redis, and MySQL in the SQL store, checked by
    the same contract tests as the stores there are.
-2. **Transactional mode.** The key's completion is written in the same
-   `SqlClient` transaction as the handler's own writes, so a crash cannot
-   leave the side effect done and the key unrecorded.
 
 ## Later
 

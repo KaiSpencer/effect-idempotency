@@ -134,6 +134,8 @@ has the details.
   a process goes away.
 - [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
   or SQLite, or a store of your own.
+- [Transactional mode](https://effect-idempotency.vercel.app/stores/transactions):
+  commit a handler's database writes and its stored response together.
 - [Metrics and tracing](https://effect-idempotency.vercel.app/behaviour/observability):
   replays, conflicts, unstored responses and store latency, as Effect metrics
   and spans.

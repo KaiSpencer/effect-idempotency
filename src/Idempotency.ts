@@ -20,20 +20,20 @@
  *
  * @module
  */
+import type { Exit } from "effect";
 import {
   type ByteSize,
   Clock,
   Context,
   Duration,
   Effect,
-  Exit,
   FiberSet,
   Layer,
   Result,
   Scope,
   Semaphore,
 } from "effect";
-import { Digest } from "effect/crypto";
+import { Digest, SecureRandom } from "effect/crypto";
 import {
   HttpEffect,
   type HttpRouter,
@@ -42,6 +42,7 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import { HttpApiMiddleware } from "effect/http-api";
+import type { SqlClient } from "effect/sql";
 import {
   IdempotencyKeyInProgress,
   IdempotencyKeyInvalid,
@@ -51,13 +52,15 @@ import {
 } from "./IdempotencyError.ts";
 import * as IdempotencyKey from "./IdempotencyKey.ts";
 import type * as IdempotencyMetrics from "./IdempotencyMetrics.ts";
-import { IdempotencyStore } from "./IdempotencyStore.ts";
+import { IdempotencyStore, type SqlOptions } from "./IdempotencyStore.ts";
 import * as BufferedRequest from "./internal/bufferedRequest.ts";
 import * as EndpointOptions from "./internal/endpointOptions.ts";
+import * as Execution from "./internal/execution.ts";
 import * as Fingerprint from "./internal/fingerprint.ts";
 import * as StoredResponse from "./internal/storedResponse.ts";
 import * as StreamedResponse from "./internal/streamedResponse.ts";
 import * as Telemetry from "./internal/telemetry.ts";
+import * as Transactional from "./internal/transactional.ts";
 
 /** The errors every idempotency middleware declares. */
 export const errors = [
@@ -427,10 +430,33 @@ export const layer = <Id, Requires>(
   >,
   options: Options<Requires>,
 ): Layer.Layer<Id, never, IdempotencyStore> =>
+  make(
+    service,
+    options,
+    Effect.map(IdempotencyStore, (store): Execution.Execution => ({
+      store,
+      run: Execution.runPlain,
+    })),
+  );
+
+/**
+ * The middleware of {@link layer} and {@link layerTransactional}, which
+ * differ in how a claimed request runs its handler and first stores its
+ * response.
+ */
+const make = <Id, Requires, R>(
+  service: Context.Service<
+    Id,
+    HttpApiMiddleware.HttpApiMiddleware<never, Errors, Requires>
+  >,
+  options: Options<Requires>,
+  execution: Effect.Effect<Execution.Execution, never, R>,
+): Layer.Layer<Id, never, Exclude<R, Scope.Scope>> =>
   Layer.effect(
     service,
     Effect.gen(function* () {
-      const store = Telemetry.instrumentStore(yield* IdempotencyStore);
+      const { run, store: plainStore } = yield* execution;
+      const store = Telemetry.instrumentStore(plainStore);
       const digest = yield* Digest.Digest;
       const defaults: EndpointOptions.Inputs = options;
       const checked = EndpointOptions.resolve([defaults]);
@@ -645,36 +671,35 @@ export const layer = <Id, Requires>(
                 leaveHandlerScope("request", exit),
               );
 
-              const exit = yield* Effect.exit(
-                Effect.provideService(handler, Scope.Scope, handlerScope),
-              );
-              if (Exit.isFailure(exit)) {
+              const outcome = yield* run({
+                claim: result.claim,
+                handler: Effect.provideService(
+                  handler,
+                  Scope.Scope,
+                  handlerScope,
+                ),
+                settings,
+              });
+              if (outcome._tag === "Failed") {
                 yield* release;
-                yield* settle("handler_failed");
-                return yield* Effect.failCause(exit.cause);
+                yield* settle(outcome.outcome ?? "handler_failed");
+                return yield* Effect.failCause(outcome.cause);
               }
-              const returned = exit.value;
+              if (outcome._tag === "Discarded") {
+                yield* release;
+                yield* settle(outcome.outcome);
+                return outcome.response;
+              }
+              const returned = outcome.response;
               // A status the endpoint's `storeStatus` does not store is not a
               // result to keep, and its key is always released, whatever
               // `unstorableResponse` says. By default that is 400 and above:
               // `HttpApi` answers some request errors, such as an unsupported
               // content type, with a response and not with a failure. A
-              // predicate that throws stores nothing: the handler has run, so
-              // its response is still sent and its key released.
-              const storeStatus = yield* Effect.catch(
-                Effect.try({
-                  try: () => settings.storeStatus(returned.status),
-                  catch: (cause) => cause,
-                }),
-                (cause) =>
-                  Effect.as(
-                    Effect.logError(
-                      "effect-idempotency: storeStatus threw, so the response is not stored",
-                      cause,
-                    ),
-                    false,
-                  ),
-              );
+              // response stored already passed these checks.
+              const storeStatus =
+                outcome.stored ||
+                (yield* Execution.storesStatus(settings, returned.status));
               const kind = StoredResponse.storable(returned);
               // An error response without a body cannot be told from one
               // that Effect sends in its place when the request fails after
@@ -837,7 +862,9 @@ export const layer = <Id, Requires>(
                       ),
                     })
                   : undefined;
-              if (streamed === undefined) yield* write;
+              if (streamed === undefined) {
+                yield* outcome.stored ? settle("stored") : write;
+              }
               const outgoing = streamed?.response ?? returned;
               sent.stored = outgoing;
               // Stores the response again if the handler's changes were made
@@ -866,3 +893,83 @@ export const layer = <Id, Requires>(
       });
     }),
   ).pipe(Layer.provide(Digest.layerWebCrypto));
+
+/** The options of {@link layerTransactional}. */
+export interface TransactionalOptions<Requires>
+  extends Options<Requires>, SqlOptions {}
+
+/**
+ * Provides an idempotency middleware declared with {@link Service} whose
+ * handler runs in a transaction of the `SqlClient`, and whose response is
+ * stored in that same transaction. A handler's writes to the database then
+ * commit together with its stored response, or not at all: a crash, a failed
+ * write or a lost key cannot leave the writes done and the key unanswered,
+ * nor the response stored and the writes undone.
+ *
+ * The keys are kept as `IdempotencyStore.layerSql` keeps them, in PostgreSQL
+ * or SQLite, in the table named by `table`. The middleware takes no
+ * `IdempotencyStore`: it reads and writes the table through the `SqlClient`
+ * it is provided with. Provide it with the very `SqlClient` the handlers
+ * use, as one layer: a transaction belongs to one client, and a write made
+ * through another is not part of it.
+ *
+ * It answers as {@link layer} does, with these differences:
+ *
+ * - The key is claimed before the transaction begins, and the claim commits
+ *   on its own, so that another request with the key gets
+ *   `IdempotencyKeyInProgress` while the handler runs. On a client with one
+ *   connection, as Effect's SQLite clients, that request waits for the
+ *   transaction instead.
+ * - The transaction commits only with the response stored in it. A handler
+ *   that fails or dies, or whose response is not stored, has its writes
+ *   rolled back, and the key is released. A response is stored as with
+ *   {@link layer}: by the endpoint's `storeStatus`, with a body in memory of
+ *   at most `maxStoredBytes`, and a retention above zero.
+ * - The response is stored before the transaction commits, and only if the
+ *   key is still this request's. If its lock expired and another request
+ *   took it, the transaction rolls back and the request fails with
+ *   `IdempotencyKeyInProgress`. A retry then gets what that request answers.
+ * - A response of 400 or above that is not stored is still sent. A success
+ *   that is not stored, such as a streamed body, dies instead, since the
+ *   writes it reports were undone: `unstorableResponse` does not apply.
+ * - On an endpoint whose key is optional, a request without one runs the
+ *   handler without a transaction.
+ * - A change the handler registers for its response, such as
+ *   `HttpApiBuilder.securitySetCookie`, is made after the commit, and stored
+ *   as {@link layer} stores it: if that write fails, a replay lacks it.
+ *
+ * What the handler does outside the database, such as calling another API or
+ * sending an email, is not undone by a rollback, and runs again on a retry.
+ * On PostgreSQL a statement that fails aborts the transaction, even when the
+ * handler recovers from it: run such a statement in a nested
+ * `sql.withTransaction`. A finalizer of the handler's scope runs after the
+ * transaction has ended, and cannot use it: use `sql.afterCommit` for SQL
+ * that follows the commit.
+ *
+ * ```ts
+ * const PaymentIdempotencyLive = Idempotency.layerTransactional(
+ *   PaymentIdempotency,
+ *   { scope: Effect.map(CurrentUser, (user) => user.id) },
+ * )
+ *
+ * const ServerLive = HttpApiBuilder.layer(Api).pipe(
+ *   Layer.provide([PaymentsLive, PaymentIdempotencyLive]),
+ *   Layer.provide(PgClient.layer({ url })),
+ * )
+ * ```
+ */
+export const layerTransactional = <Id, Requires>(
+  service: Context.Service<
+    Id,
+    HttpApiMiddleware.HttpApiMiddleware<never, Errors, Requires>
+  >,
+  options: TransactionalOptions<Requires>,
+): Layer.Layer<Id, never, SqlClient.SqlClient> =>
+  make(
+    service,
+    options,
+    Effect.provide(
+      Transactional.make({ table: options.table }),
+      SecureRandom.layerWebCrypto,
+    ),
+  );
