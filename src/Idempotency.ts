@@ -21,7 +21,7 @@
  * @module
  */
 import {
-  ByteSize,
+  type ByteSize,
   Clock,
   Context,
   Duration,
@@ -29,6 +29,7 @@ import {
   Exit,
   FiberSet,
   Layer,
+  Result,
   Scope,
   Semaphore,
 } from "effect";
@@ -40,11 +41,7 @@ import {
   HttpServerRespondable,
   HttpServerResponse,
 } from "effect/http";
-import {
-  type HttpApiEndpoint,
-  type HttpApiGroup,
-  HttpApiMiddleware,
-} from "effect/http-api";
+import { HttpApiMiddleware } from "effect/http-api";
 import {
   IdempotencyKeyInProgress,
   IdempotencyKeyInvalid,
@@ -56,6 +53,7 @@ import * as IdempotencyKey from "./IdempotencyKey.ts";
 import type * as IdempotencyMetrics from "./IdempotencyMetrics.ts";
 import { IdempotencyStore } from "./IdempotencyStore.ts";
 import * as BufferedRequest from "./internal/bufferedRequest.ts";
+import * as EndpointOptions from "./internal/endpointOptions.ts";
 import * as Fingerprint from "./internal/fingerprint.ts";
 import * as StoredResponse from "./internal/storedResponse.ts";
 import * as StreamedResponse from "./internal/streamedResponse.ts";
@@ -129,17 +127,150 @@ export class FingerprintBody extends Context.Service<
 >()("effect-idempotency/FingerprintBody") {}
 
 /**
- * Whether {@link FingerprintBody} is on for an endpoint. An annotation on the
- * group applies to the endpoints added to it after it, so the group's own
- * annotations are read too.
+ * An endpoint annotation: whether a request must carry an `Idempotency-Key`.
+ * It must by default.
+ *
+ * Set it to `false` on an endpoint, or a group, where a key is optional. A
+ * request without the header then runs the handler as if the middleware were
+ * not there: nothing is claimed, stored or replayed. A request with a header
+ * that is not a valid key is still refused with `IdempotencyKeyInvalid`, and
+ * one with a valid key is handled as usual.
+ *
+ * Declare the header optional in the endpoint's `headers` too, with
+ * `Schema.optional(IdempotencyKey.FromHeader)`. That marks it optional in the
+ * OpenAPI document and in a generated client; a required header would be
+ * refused by `HttpApi` before the handler runs.
+ *
+ * ```ts
+ * HttpApiEndpoint.post("comment", "/comments", {
+ *   headers: Schema.Struct({
+ *     "idempotency-key": Schema.optional(IdempotencyKey.FromHeader),
+ *   }),
+ *   payload: Comment,
+ * })
+ *   .middleware(CommentIdempotency)
+ *   .annotate(Idempotency.RequireKey, false)
+ * ```
  */
-const fingerprintsBody = (
-  endpoint: HttpApiEndpoint.Top,
-  group: HttpApiGroup.Top,
-): boolean =>
-  Context.getOrUndefined(endpoint.annotations, FingerprintBody) ??
-  Context.getOrUndefined(group.annotations, FingerprintBody) ??
-  true;
+export class RequireKey extends Context.Service<RequireKey, boolean>()(
+  "effect-idempotency/RequireKey",
+) {}
+
+/**
+ * An endpoint annotation: how long a stored response is replayed, in place of
+ * the `retention` of {@link layer}.
+ *
+ * Zero stores nothing: the key is held while the handler runs, so a duplicate
+ * sent at the same time is refused with `IdempotencyKeyInProgress`, and is
+ * released when it ends, so a later retry runs the handler again.
+ * `Duration.infinity` keeps the response for good.
+ */
+export class Retention extends Context.Service<Retention, Duration.Input>()(
+  "effect-idempotency/Retention",
+) {}
+
+/**
+ * An endpoint annotation: how long a request may hold a key before another
+ * request may take it, in place of the `lockExpiry` of {@link layer}. Make it
+ * longer than the endpoint's slowest handler: a retry that arrives after it
+ * runs the handler again, alongside the first request.
+ */
+export class LockExpiry extends Context.Service<LockExpiry, Duration.Input>()(
+  "effect-idempotency/LockExpiry",
+) {}
+
+/**
+ * An endpoint annotation: the largest response body that is stored, in place
+ * of the `maxStoredBytes` of {@link layer}. Zero stores only a response
+ * without a body.
+ */
+export class MaxStoredBytes extends Context.Service<
+  MaxStoredBytes,
+  ByteSize.Input
+>()("effect-idempotency/MaxStoredBytes") {}
+
+/**
+ * An endpoint annotation: request headers whose values are part of what makes
+ * two requests the same request, on top of the method, path, query string
+ * and body. A key reused with another value in one of them is refused with
+ * `IdempotencyKeyMismatch`.
+ *
+ * Use it for a header that changes what the handler does, such as an API
+ * version or a tenant. Names are compared without case. The values are
+ * hashed with SHA-256, with the request's scope and key, before they reach
+ * the store, so it never holds them as they were sent; a value that can be
+ * guessed, such as a version number, can still be found from its hash.
+ *
+ * An empty list adds none, and so clears a list the group gives.
+ *
+ * ```ts
+ * HttpApiEndpoint.post("create", "/payments", { ... })
+ *   .middleware(PaymentIdempotency)
+ *   .annotate(Idempotency.FingerprintHeaders, ["api-version"])
+ * ```
+ */
+export class FingerprintHeaders extends Context.Service<
+  FingerprintHeaders,
+  ReadonlyArray<string>
+>()("effect-idempotency/FingerprintHeaders") {}
+
+/**
+ * An endpoint annotation: which statuses of a response the handler returns
+ * are stored and replayed. By default a status below 400 is.
+ *
+ * It applies to a response the handler succeeds with, such as one whose
+ * success schema has a `4xx` status, or an `HttpServerResponse` it returns.
+ * An error the handler fails with is not a response yet when the middleware
+ * sees it, so it always releases the key.
+ *
+ * Some statuses are never stored, whatever the predicate says: 500 and above,
+ * since a retry of a server error should run the handler again; 413, 415 and
+ * 426, which `HttpApi` answers itself when it refuses a request before the
+ * handler; and 408, 409, 425 and 429, which ask the client to retry. Nor is
+ * a response of 400 or above without a body, which cannot be told from the
+ * error response Effect sends when the request fails after the handler. A
+ * predicate that throws stores nothing, and the error is logged.
+ *
+ * Give such a success a status the middleware's errors do not use, not 400,
+ * 409, 410 or 422, or a generated client decodes those errors as it.
+ *
+ * ```ts
+ * HttpApiEndpoint.post("transfer", "/transfers", {
+ *   payload: Transfer,
+ *   success: [Accepted, Declined.pipe(HttpApiSchema.status(402))],
+ * })
+ *   .middleware(TransferIdempotency)
+ *   .annotate(Idempotency.StoreStatus, (status) => status < 500)
+ * ```
+ */
+export class StoreStatus extends Context.Service<
+  StoreStatus,
+  (status: number) => boolean
+>()("effect-idempotency/StoreStatus") {}
+
+/**
+ * An endpoint annotation: what happens to the key of a request that
+ * succeeded with a response that is not stored, in place of the
+ * `unstorableResponse` of {@link layer}. See {@link Options}.
+ */
+export class UnstorableResponse extends Context.Service<
+  UnstorableResponse,
+  "release" | "retain"
+>()("effect-idempotency/UnstorableResponse") {}
+
+/** The settings one set of annotations gives. */
+const fromAnnotations = (
+  annotations: Context.Context<never>,
+): EndpointOptions.Inputs => ({
+  requireKey: Context.getOrUndefined(annotations, RequireKey),
+  fingerprintBody: Context.getOrUndefined(annotations, FingerprintBody),
+  fingerprintHeaders: Context.getOrUndefined(annotations, FingerprintHeaders),
+  retention: Context.getOrUndefined(annotations, Retention),
+  lockExpiry: Context.getOrUndefined(annotations, LockExpiry),
+  maxStoredBytes: Context.getOrUndefined(annotations, MaxStoredBytes),
+  storeStatus: Context.getOrUndefined(annotations, StoreStatus),
+  unstorableResponse: Context.getOrUndefined(annotations, UnstorableResponse),
+});
 
 /**
  * Declares an idempotency middleware: an `HttpApiMiddleware.Service` class
@@ -161,7 +292,14 @@ export const Service =
   <const Id extends string>(id: Id) =>
     HttpApiMiddleware.Service<Self, Config>()(id, { error: errors });
 
-/** The options of {@link layer}. */
+/**
+ * The options of {@link layer}.
+ *
+ * Every option but `scope` is a default that an endpoint can replace with
+ * the annotation of the same name, such as {@link Retention} for
+ * `retention`. For each setting an endpoint's own annotation wins, then its
+ * group's, then the option here, then the built-in default.
+ */
 export interface Options<Requires> {
   /**
    * Who a key belongs to, read once per request. A key is unique within its
@@ -190,6 +328,27 @@ export interface Options<Requires> {
    * response takes while it is read. Defaults to 1 MiB.
    */
   readonly maxStoredBytes?: ByteSize.Input | undefined;
+  /**
+   * Whether a request without an `Idempotency-Key` is refused. Defaults to
+   * `true`. See {@link RequireKey}.
+   */
+  readonly requireKey?: boolean | undefined;
+  /**
+   * Whether the body is part of the fingerprint. Defaults to `true`. See
+   * {@link FingerprintBody}.
+   */
+  readonly fingerprintBody?: boolean | undefined;
+  /**
+   * Request headers whose values are part of the fingerprint. Defaults to
+   * none. See {@link FingerprintHeaders}.
+   */
+  readonly fingerprintHeaders?: ReadonlyArray<string> | undefined;
+  /**
+   * Which statuses of a response the handler returns are stored. Defaults to
+   * a status below 400; one of 500 or above is never stored. See
+   * {@link StoreStatus}.
+   */
+  readonly storeStatus?: ((status: number) => boolean) | undefined;
   /**
    * What happens to the key of a request that succeeded with a response that
    * is not stored: one over `maxStoredBytes`, or whose body is a file or form
@@ -223,6 +382,8 @@ export interface Options<Requires> {
  * - A new key runs the handler. If it succeeds with a status below 400, the
  *   response is stored and sent. If it fails, dies, or answers 400 or above,
  *   the key is released and the next request with it runs the handler again.
+ *   That is by default: an endpoint's `StoreStatus` and `Retention` change
+ *   which responses are stored.
  * - A key used before with a different request fails with
  *   `IdempotencyKeyMismatch`.
  * - A key whose first request is still running fails with
@@ -253,6 +414,11 @@ export interface Options<Requires> {
  *
  * Each request is counted in the metrics of `IdempotencyMetrics`, and each
  * store call is timed there and traced in a span of its own.
+ *
+ * An endpoint or a group can change these settings with annotations: see
+ * {@link Options}. The layer dies when an option cannot be used, such as a
+ * duration that does not parse, and so does the layer of a group with an
+ * endpoint whose annotations cannot be used, so the server does not start.
  */
 export const layer = <Id, Requires>(
   service: Context.Service<
@@ -266,40 +432,61 @@ export const layer = <Id, Requires>(
     Effect.gen(function* () {
       const store = Telemetry.instrumentStore(yield* IdempotencyStore);
       const digest = yield* Digest.Digest;
-      const retention = Duration.fromInputUnsafe(
-        options.retention ?? "24 hours",
-      );
-      const lockExpiry = Duration.fromInputUnsafe(
-        options.lockExpiry ?? "5 minutes",
-      );
-      const lockExpiryMillis = Duration.toMillis(lockExpiry);
-      const maxStoredBytes = ByteSize.toNumberUnsafe(
-        options.maxStoredBytes === undefined
-          ? ByteSize.mebibytes(1)
-          : ByteSize.fromInputUnsafe(options.maxStoredBytes),
-      );
+      const defaults: EndpointOptions.Inputs = options;
+      const checked = EndpointOptions.resolve([defaults]);
+      if (Result.isFailure(checked)) {
+        return yield* Effect.die(
+          new Error(`effect-idempotency: ${checked.failure}`),
+        );
+      }
       // The fibers that read streamed responses. They outlive the request
       // that started them, and are interrupted when the layer is released.
       const streams = yield* FiberSet.make();
       // What is stored in place of a response that is not, made once: the
       // problem a retry is answered with, which is all a reader that does not
-      // know `notStored` finds.
-      const unavailable =
-        options.unstorableResponse === "retain"
-          ? StoredResponse.fromResponse(
-              yield* HttpServerRespondable.toResponse(
-                new IdempotencyKeyResponseUnavailable(),
-              ),
-            )
-          : undefined;
+      // know `notStored` finds. It is made whatever the layer's own
+      // `unstorableResponse`, since an endpoint can set its own.
+      const unavailableResponse = StoredResponse.fromResponse(
+        yield* HttpServerRespondable.toResponse(
+          new IdempotencyKeyResponseUnavailable(),
+        ),
+      );
 
-      return service.of(
-        Effect.fnUntraced(function* (httpEffect, { endpoint, group }) {
+      // `HttpApiBuilder` applies a middleware once per endpoint, when it
+      // builds the routes, so the settings are decided once per endpoint and
+      // not once per request. That is while the layer of the endpoint's group
+      // is built, so an annotation that cannot be used fails it, and the
+      // server does not start, rather than failing every request later.
+      return service.of((httpEffect, { endpoint, group }) => {
+        const resolved = EndpointOptions.resolve([
+          fromAnnotations(endpoint.annotations),
+          fromAnnotations(group.annotations),
+          defaults,
+        ]);
+        if (Result.isFailure(resolved)) {
+          throw new Error(
+            `effect-idempotency: the endpoint ${group.identifier}.${endpoint.identifier}: ${resolved.failure}`,
+          );
+        }
+        const settings = resolved.success;
+        const { retention, lockExpiry, maxStoredBytes } = settings;
+        const lockExpiryMillis = Duration.toMillis(lockExpiry);
+        const unavailable =
+          settings.unstorableResponse === "retain"
+            ? unavailableResponse
+            : undefined;
+        return Effect.gen(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
           const header = request.headers[IdempotencyKey.headerName];
           if (header === undefined) {
-            yield* Telemetry.request("missing_key");
-            return yield* new IdempotencyKeyMissing();
+            if (settings.requireKey) {
+              yield* Telemetry.request("missing_key");
+              return yield* new IdempotencyKeyMissing();
+            }
+            // An optional key that was not sent: the request runs as if the
+            // middleware were not there.
+            yield* Telemetry.request("skipped");
+            return yield* httpEffect;
           }
           const key = IdempotencyKey.parse(header);
           if (key === undefined) {
@@ -310,11 +497,14 @@ export const layer = <Id, Requires>(
           const scope = yield* options.scope;
           // A body over `HttpIncomingMessage.MaxBodySize` fails to read, and
           // the defect is answered `413`.
-          const body = fingerprintsBody(endpoint, group)
+          const body = settings.fingerprintBody
             ? yield* Effect.orDie(request.arrayBuffer)
             : undefined;
           const fingerprint = yield* Effect.provideService(
-            Fingerprint.make(request, body),
+            Fingerprint.make(request, body, {
+              headers: settings.fingerprintHeaders,
+              salt: [scope, key],
+            }),
             Digest.Digest,
             digest,
           );
@@ -406,9 +596,17 @@ export const layer = <Id, Requires>(
               // to the error response it then sends. The handler meant them
               // for the response that is stored, so that one takes its place
               // until they are made.
+              // A stored response can itself have an error status, with
+              // `storeStatus`, and is told from the error response by its
+              // body.
               yield* HttpEffect.appendPreResponseHandler((_request, response) =>
                 Effect.sync(() => {
-                  if (sent.stored === undefined || response.status < 400)
+                  if (
+                    sent.stored === undefined ||
+                    response.status < 400 ||
+                    (response.status === sent.stored.status &&
+                      response.body === sent.stored.body)
+                  )
                     return response;
                   sent.displaced = response;
                   return sent.stored;
@@ -456,13 +654,47 @@ export const layer = <Id, Requires>(
                 return yield* Effect.failCause(exit.cause);
               }
               const returned = exit.value;
-              // An error response is not stored either, and its key is always
-              // released: it is not a success. `HttpApi` answers some request
-              // errors, such as an unsupported content type, with a response
-              // and not with a failure.
-              if (returned.status >= 400) {
+              // A status the endpoint's `storeStatus` does not store is not a
+              // result to keep, and its key is always released, whatever
+              // `unstorableResponse` says. By default that is 400 and above:
+              // `HttpApi` answers some request errors, such as an unsupported
+              // content type, with a response and not with a failure. A
+              // predicate that throws stores nothing: the handler has run, so
+              // its response is still sent and its key released.
+              const storeStatus = yield* Effect.catch(
+                Effect.try({
+                  try: () => settings.storeStatus(returned.status),
+                  catch: (cause) => cause,
+                }),
+                (cause) =>
+                  Effect.as(
+                    Effect.logError(
+                      "effect-idempotency: storeStatus threw, so the response is not stored",
+                      cause,
+                    ),
+                    false,
+                  ),
+              );
+              const kind = StoredResponse.storable(returned);
+              // An error response without a body cannot be told from one
+              // that Effect sends in its place when the request fails after
+              // the handler, which shares the same empty body, so it is not
+              // stored. See the pre-response handler above.
+              const emptyError =
+                returned.status >= 400 &&
+                kind._tag === "Bytes" &&
+                kind.body === undefined;
+              if (!storeStatus || emptyError) {
                 yield* release;
-                yield* settle("error_status");
+                yield* settle(
+                  returned.status >= 400 ? "error_status" : "not_stored",
+                );
+                return returned;
+              }
+              // With a retention of zero or less nothing is kept.
+              if (!Duration.isPositive(retention)) {
+                yield* release;
+                yield* settle("not_stored");
                 return returned;
               }
 
@@ -502,7 +734,6 @@ export const layer = <Id, Requires>(
                           ),
                       },
                     );
-              const kind = StoredResponse.storable(returned);
               if (kind._tag === "None") {
                 yield* unstored("Unsupported");
                 return returned;
@@ -631,7 +862,7 @@ export const layer = <Id, Requires>(
               return outgoing;
             }),
           );
-        }),
-      );
+        });
+      });
     }),
   ).pipe(Layer.provide(Digest.layerWebCrypto));

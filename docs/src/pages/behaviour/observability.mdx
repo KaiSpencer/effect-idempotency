@@ -32,7 +32,8 @@ limit, or whose client goes while its body is read.
 | `in_progress` | was a retry while the first request was still running.                         | `409`                        |
 | `mismatch`    | reused a key with another request.                                             | `422`                        |
 | `unavailable` | was a retry of a success whose response was not stored, kept under `"retain"`. | `410`                        |
-| `missing_key` | had no `Idempotency-Key` header.                                               | `400`                        |
+| `missing_key` | had no `Idempotency-Key` header, where one is required.                        | `400`                        |
+| `skipped`     | had no `Idempotency-Key` header, where the endpoint makes it optional.         | The handler's response       |
 | `invalid_key` | had a header that is not a valid key.                                          | `400`                        |
 | `store_error` | could not be claimed, because the store failed.                                | The request dies, as a `500` |
 
@@ -52,7 +53,8 @@ a retry runs the handler again, side effects included.
 | `stored`              | was written to the store, and is replayed to a retry.                                                                               |
 | `store_error`         | could not be written the first time, nor, under `"retain"`, the record kept in its place. The key stays claimed until `lockExpiry`. |
 | `handler_failed`      | was not made: the handler failed or died.                                                                                           |
-| `error_status`        | had a status of 400 or above.                                                                                                       |
+| `error_status`        | had a status of 400 or above that is not stored: any, unless the endpoint's `StoreStatus` allows it, and always one without a body. |
+| `not_stored`          | had a status below 400 the endpoint's `StoreStatus` refuses, or the endpoint's `Retention` is zero.                                 |
 | `unstorable`          | had a body that is a file or form data.                                                                                             |
 | `over_limit`          | had a body over `maxStoredBytes`, streamed or not.                                                                                  |
 | `unstorable_retained` | as `unstorable`, under `unstorableResponse: "retain"`: the key is kept.                                                             |

@@ -10,6 +10,13 @@ import { Idempotency } from "effect-idempotency";
 | [`layer`](#layer)                     | Function   | Provides a middleware declared with `Service`.         |
 | [`Options`](#options)                 | Interface  | The options of `layer`.                                |
 | [`FingerprintBody`](#fingerprintbody) | Annotation | Whether an endpoint's body is part of its fingerprint. |
+| [`RequireKey`](#annotations)          | Annotation | Whether an endpoint's requests must carry a key.       |
+| [`Retention`](#annotations)           | Annotation | An endpoint's `retention`.                             |
+| [`LockExpiry`](#annotations)          | Annotation | An endpoint's `lockExpiry`.                            |
+| [`MaxStoredBytes`](#annotations)      | Annotation | An endpoint's `maxStoredBytes`.                        |
+| [`FingerprintHeaders`](#annotations)  | Annotation | Request headers that are part of the fingerprint.      |
+| [`StoreStatus`](#annotations)         | Annotation | Which statuses of a returned response are stored.      |
+| [`UnstorableResponse`](#annotations)  | Annotation | An endpoint's `unstorableResponse`.                    |
 | [`errors`](#errors)                   | Constant   | The errors every idempotency middleware declares.      |
 | [`Errors`](#errors)                   | Type       | The type of `errors`.                                  |
 | [`replayedHeader`](#replayedheader)   | Constant   | The header a replayed response carries.                |
@@ -103,6 +110,10 @@ The options of [`layer`](#layer).
 | `retention`          | `Duration.Input`                  | `"24 hours"`  | How long a stored response is replayed.                                    |
 | `lockExpiry`         | `Duration.Input`                  | `"5 minutes"` | How long a request may hold a key before another request may take it.      |
 | `maxStoredBytes`     | `ByteSize.Input`                  | `"1 MiB"`     | The largest response body that is stored.                                  |
+| `requireKey`         | `boolean`                         | `true`        | Whether a request without a key is refused.                                |
+| `fingerprintBody`    | `boolean`                         | `true`        | Whether the body is part of the fingerprint.                               |
+| `fingerprintHeaders` | `ReadonlyArray<string>`           | None          | Request headers whose values are part of the fingerprint.                  |
+| `storeStatus`        | `(status: number) => boolean`     | Below 400     | Which statuses of a response the handler returns are stored.               |
 | `unstorableResponse` | `"release" \| "retain"`           | `"release"`   | What happens to the key of a success whose response is not stored.         |
 
 - **`scope`**: a key is unique within its scope, so two callers that send the
@@ -124,6 +135,13 @@ The options of [`layer`](#layer).
   its key for the `retention`, and a retry fails with
   `IdempotencyKeyResponseUnavailable` without running the handler. See
   [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
+
+Every option but `scope` is a default: an endpoint or a group replaces it with
+the [annotation](#annotations) of the same name. See
+[Per-endpoint options](/behaviour/endpoint-options#which-value-wins).
+
+The layer fails to build when an option cannot be used, such as a duration
+that does not parse or a header name with a space.
 
 A `Duration.Input` is, for example, a `Duration`, a number of milliseconds, or
 a string such as `"30 seconds"`. A `ByteSize.Input` is, for example, a number
@@ -160,6 +178,49 @@ const upload = HttpApiEndpoint.post("upload", "/receipts", {
 | `false` | Leaves the body for the handler to stream. Compares the method, path, query string, `Content-Digest` and `Repr-Digest`. |
 
 See [Streams and uploads](/behaviour/streams#leaving-the-body-out-of-the-fingerprint).
+
+## Annotations
+
+Each replaces, for an endpoint or a group, the [option](#options) of the same
+name. For each setting the endpoint's annotation wins, then its group's, then
+the layer's option. [Per-endpoint options](/behaviour/endpoint-options) has
+what each one does.
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Endpoint.ts
+import { Schema } from "effect";
+import { HttpApiEndpoint } from "effect/http-api";
+import { Idempotency, IdempotencyKey } from "effect-idempotency";
+import { Payment, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const create = HttpApiEndpoint.post("create", "/payments", {
+  headers: Schema.Struct({
+    "idempotency-key": Schema.optional(IdempotencyKey.FromHeader),
+  }),
+  success: Payment,
+})
+  .middleware(PaymentIdempotency)
+  .annotate(Idempotency.RequireKey, false)
+  .annotate(Idempotency.Retention, "7 days")
+  .annotate(Idempotency.LockExpiry, "1 minute")
+  .annotate(Idempotency.MaxStoredBytes, "64 KiB")
+  .annotate(Idempotency.FingerprintHeaders, ["api-version"])
+  .annotate(Idempotency.StoreStatus, (status) => status < 500);
+```
+
+| Annotation           | Value                         | Option               |
+| -------------------- | ----------------------------- | -------------------- |
+| `RequireKey`         | `boolean`                     | `requireKey`         |
+| `Retention`          | `Duration.Input`              | `retention`          |
+| `LockExpiry`         | `Duration.Input`              | `lockExpiry`         |
+| `MaxStoredBytes`     | `ByteSize.Input`              | `maxStoredBytes`     |
+| `FingerprintBody`    | `boolean`                     | `fingerprintBody`    |
+| `FingerprintHeaders` | `ReadonlyArray<string>`       | `fingerprintHeaders` |
+| `StoreStatus`        | `(status: number) => boolean` | `storeStatus`        |
+| `UnstorableResponse` | `"release" \| "retain"`       | `unstorableResponse` |
 
 ## errors
 

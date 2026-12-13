@@ -37,7 +37,11 @@ import { Metric } from "effect";
  * - `unavailable`: the key's first request succeeded with a response that
  *   was not stored, kept under `unstorableResponse: "retain"`, and the
  *   request failed with `IdempotencyKeyResponseUnavailable`.
- * - `missing_key`: there was no `Idempotency-Key` header.
+ * - `missing_key`: there was no `Idempotency-Key` header, where one is
+ *   required.
+ * - `skipped`: there was no `Idempotency-Key` header, where the endpoint
+ *   makes it optional with `Idempotency.RequireKey`, so the handler ran
+ *   without the middleware.
  * - `invalid_key`: the header was not a valid key.
  * - `store_error`: the store failed to claim the key, so the request died.
  */
@@ -48,6 +52,7 @@ export type RequestOutcome =
   | "mismatch"
   | "unavailable"
   | "missing_key"
+  | "skipped"
   | "invalid_key"
   | "store_error";
 
@@ -59,6 +64,7 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
   "mismatch",
   "unavailable",
   "missing_key",
+  "skipped",
   "invalid_key",
   "store_error",
 ];
@@ -79,7 +85,12 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
  *   and the write made when the handler's changes reach the response
  *   succeeds, the response is stored but counted here.
  * - `handler_failed`: the handler failed or died.
- * - `error_status`: the handler answered with a status of 400 or above.
+ * - `error_status`: the handler answered with a status of 400 or above
+ *   that is not stored: by default any, and otherwise one the endpoint's
+ *   `Idempotency.StoreStatus` refuses, or one without a body.
+ * - `not_stored`: the handler answered with a status below 400 that the
+ *   endpoint's `Idempotency.StoreStatus` refuses, or the endpoint's
+ *   retention is zero.
  * - `unstorable`: the body was a file or form data.
  * - `over_limit`: the body, streamed or not, was over `maxStoredBytes`.
  * - `unstorable_retained`, `over_limit_retained`: as `unstorable` and
@@ -97,6 +108,7 @@ export type ResponseOutcome =
   | "store_error"
   | "handler_failed"
   | "error_status"
+  | "not_stored"
   | "unstorable"
   | "over_limit"
   | "unstorable_retained"
@@ -110,6 +122,7 @@ export const responseOutcomes: ReadonlyArray<ResponseOutcome> = [
   "store_error",
   "handler_failed",
   "error_status",
+  "not_stored",
   "unstorable",
   "over_limit",
   "unstorable_retained",

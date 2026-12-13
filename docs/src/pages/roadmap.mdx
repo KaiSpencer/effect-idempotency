@@ -19,6 +19,11 @@
   or a lost answer with backoff, and only on a protected endpoint with a body
   that can be sent again. See [Retrying from a client](/client). Merged, in
   the next release.
+- Per-endpoint options: annotations that set, for one endpoint or a group, an
+  optional key, the retention, the lock expiry, the size limit, headers in the
+  fingerprint, which statuses are stored, and whether the key of an unstored
+  response is kept. See
+  [Per-endpoint options](/behaviour/endpoint-options).
 
 The package is in development, on `0.x`: a breaking change is a minor version.
 Releases are listed in the
@@ -28,9 +33,7 @@ Releases are listed in the
 
 1. **More stores.** A layer for Redis, and MySQL in the SQL store, checked by
    the same contract tests as the stores there are.
-2. **Per-endpoint options.** An optional key, the request fields that make up
-   the fingerprint, and a size limit per endpoint.
-3. **Transactional mode.** The key's completion is written in the same
+2. **Transactional mode.** The key's completion is written in the same
    `SqlClient` transaction as the handler's own writes, so a crash cannot
    leave the side effect done and the key unrecorded.
 

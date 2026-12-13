@@ -39,6 +39,12 @@ Two `Idempotency-Key` headers are refused, because they arrive joined by a
 comma and which key was meant cannot be told. See
 [The key](/behaviour/key#quoted-and-bare).
 
+## Settings per endpoint, not per API
+
+An annotation on an endpoint or a group changes its settings, but one on the
+`HttpApi` itself is not read. Give an API-wide value to `Idempotency.layer`.
+See [Per-endpoint options](/behaviour/endpoint-options#which-value-wins).
+
 ## Store limits
 
 Each store has limits of its own:
