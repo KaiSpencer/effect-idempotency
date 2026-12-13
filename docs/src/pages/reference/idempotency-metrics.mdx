@@ -1,0 +1,73 @@
+# IdempotencyMetrics [The metrics and span names the middleware records]
+
+```ts twoslash
+import { IdempotencyMetrics } from "effect-idempotency";
+```
+
+| Export                                                                    | Kind    | What it is                                           |
+| ------------------------------------------------------------------------- | ------- | ---------------------------------------------------- |
+| [`requests`](#requests)                                                   | Counter | Each request, by what the middleware did with it.    |
+| [`responses`](#responses)                                                 | Counter | Each response of a handler that ran, by its fate.    |
+| [`storeDuration`](#storeduration)                                         | Timer   | Each call to the store.                              |
+| [`lockExpired`](#lockexpired)                                             | Counter | Each request that held its key longer than its lock. |
+| [`spanNames`](#spans)                                                     | Record  | The names of the spans around the store calls.       |
+| [`spanAttributes`](#spans)                                                | Record  | The attributes set on the request's span.            |
+| [`RequestOutcome`](#requests)                                             | Type    | The values of `outcome` on `requests`.               |
+| [`ResponseOutcome`](#responses)                                           | Type    | The values of `outcome` on `responses`.              |
+| [`StoreOperation`](#storeduration)                                        | Type    | The values of `operation` on `storeDuration`.        |
+| [`StoreOutcome`](#storeduration)                                          | Type    | The values of `outcome` on `storeDuration`.          |
+| `requestOutcomes`, `responseOutcomes`, `storeOperations`, `storeOutcomes` | Array   | Every value of each of those types.                  |
+
+[Metrics and tracing](/behaviour/observability) explains what each value
+means and what to watch. Each metric is an ordinary Effect `Metric`, so any
+exporter reports it.
+
+## requests
+
+`effect_idempotency_requests`, an incremental counter with the attribute
+`outcome`: one of `claimed`, `replayed`, `in_progress`, `mismatch`,
+`missing_key`, `invalid_key` and `store_error`. Each request that reaches the
+middleware adds one.
+
+```ts twoslash
+import { IdempotencyMetrics } from "effect-idempotency";
+
+const counter = IdempotencyMetrics.requests;
+//    ^?
+```
+
+## responses
+
+`effect_idempotency_responses`, an incremental counter with the attribute
+`outcome`: one of `stored`, `store_error`, `handler_failed`, `error_status`,
+`unstorable`, `over_limit`, `stream_failed` and `stream_abandoned`. Each
+`claimed` request adds one, once the middleware is done with its response: for
+a streamed response, when it has read the stream.
+
+## storeDuration
+
+`effect_idempotency_store_duration`, a `Metric.timer` in milliseconds, with
+the attributes `operation` (`claim`, `complete` or `release`) and `outcome`
+(`success` or `failure`). Each call the middleware makes to the store adds one
+observation, whatever the store. Its buckets double from 1 millisecond to
+about 16 seconds.
+
+## lockExpired
+
+`effect_idempotency_lock_expired`, an incremental counter without attributes.
+A `claimed` request adds one when the middleware stores or releases its
+response after its `lockExpiry` has passed.
+
+## Spans
+
+`spanNames` maps each store operation to the name of its span:
+
+| Operation  | Span                        |
+| ---------- | --------------------------- |
+| `claim`    | `IdempotencyStore.claim`    |
+| `complete` | `IdempotencyStore.complete` |
+| `release`  | `IdempotencyStore.release`  |
+
+`spanAttributes` names the two attributes set on the request's span:
+`idempotency.outcome`, the `RequestOutcome`, and `idempotency.response`, the
+`ResponseOutcome` when it is known before the response is sent.
