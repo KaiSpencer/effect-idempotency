@@ -21,6 +21,13 @@ const deadlockRetries = 10;
 const Deleted = Schema.Struct({ affectedRows: Schema.Number });
 const decodeDeleted = Schema.decodeUnknownEffect(Deleted);
 
+/** The reply to a statement that returns no rows, as the client gives it. */
+const Status = Schema.Struct({ serverStatus: Schema.Number });
+const decodeStatus = Schema.decodeUnknownEffect(Status);
+
+/** The flag of `serverStatus` set while the session is in a transaction. */
+const inTransaction = 1;
+
 /**
  * The statements of the store on MySQL, which has no `RETURNING` and pads
  * text with spaces when it compares it.
@@ -41,7 +48,11 @@ const decodeDeleted = Schema.decodeUnknownEffect(Deleted);
  * - **Within the application's transaction** the statements run as they
  *   are, without a savepoint: a deadlock rolls back that whole transaction,
  *   savepoints and all, so the error is the application's to handle, and
- *   rolling back to a savepoint would fail.
+ *   rolling back to a savepoint would fail. Nor can the store tell from
+ *   Effect that MySQL ended the transaction: if the handler went on after
+ *   such an error, every statement would commit on its own. So the store
+ *   asks the server first, and dies if the transaction has ended, rather
+ *   than store a response whose writes were rolled back.
  */
 export const statements = (
   sql: SqlClient.SqlClient,
@@ -52,13 +63,28 @@ export const statements = (
   const id = (scope: string, key: string) =>
     sql`UNHEX(SHA2(${identity(scope, key)}, 256))`;
 
+  /** Dies if MySQL has ended the transaction Effect still has open. */
+  const stillOpen = sql`DO 0`.raw.pipe(
+    Effect.flatMap(decodeStatus),
+    Effect.orDie,
+    Effect.flatMap(({ serverStatus }) =>
+      (serverStatus & inTransaction) === 0
+        ? Effect.die(
+            new Error(
+              "effect-idempotency: MySQL ended the application's transaction, as it does after a deadlock or a statement that defines a table, so the store did not write in it.",
+            ),
+          )
+        : Effect.void,
+    ),
+  );
+
   /** Runs `self` in a transaction: the application's, or its own. */
   const atomically = <A, R>(
     self: Effect.Effect<A, SqlError.SqlError, R>,
   ): Effect.Effect<A, SqlError.SqlError, R> =>
     Effect.flatMap(Effect.serviceOption(sql.transactionService), (open) =>
       Option.isSome(open)
-        ? self
+        ? Effect.andThen(stillOpen, self)
         : Effect.retry(sql.withTransaction(self), {
             times: deadlockRetries,
             while: (error) => error.reason._tag === "DeadlockError",

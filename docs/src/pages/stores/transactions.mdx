@@ -142,10 +142,14 @@ then gets the stored response.
   handler recovers from, such as an insert that may break a unique
   constraint, in a nested `sql.withTransaction`: it becomes a savepoint, and
   only it is rolled back.
-- **On MySQL, a statement that defines or alters a table**, such as
-  `CREATE TABLE` or `ALTER TABLE`, commits the transaction before it runs, so
-  the writes before it are kept whatever follows. Keep such statements out
-  of a transactional handler.
+- **On MySQL, a deadlock or a statement that defines a table ends the
+  transaction.** A deadlock rolls the whole transaction back. A statement
+  such as `CREATE TABLE` or `ALTER TABLE` commits it before it runs. Either
+  way, every statement after it commits on its own, and nothing undoes it.
+  The middleware then finds the transaction ended: it stores no response,
+  releases the key and answers `500`. So keep such statements out of a
+  transactional handler, and let a deadlock's error fail the handler, not
+  retry the statement inside it.
 - **The handler's finalizers run after the transaction.** What the handler
   registers with `Effect.addFinalizer` or `Effect.acquireRelease`, and fibers
   it forks into its scope, run after the commit or rollback, and a statement

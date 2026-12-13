@@ -77,6 +77,9 @@ const Outcome = Schema.Literals([
   "breakStore",
   // Breaks a deferred constraint, so that the commit fails.
   "failCommit",
+  // Ends the transaction behind Effect's back, as MySQL does when a statement
+  // loses a deadlock, and goes on to write after it.
+  "endTransaction",
   // Recovers from a statement that fails, which it runs in a savepoint.
   "recover",
 ]);
@@ -177,6 +180,10 @@ const OrdersLive = HttpApiBuilder.group(
             yield* sql
               .withTransaction(sql`INSERT INTO products (id) VALUES ('p')`)
               .pipe(Effect.catchTag("SqlError", () => Effect.void));
+            break;
+          case "endTransaction":
+            yield* sql`ROLLBACK`;
+            yield* sql`INSERT INTO orders (id) VALUES ('after')`;
             break;
           case "failCommit":
             yield* sql`INSERT INTO lines (product_id) VALUES ('no such product')`;
@@ -584,8 +591,7 @@ for (const backend of backends) {
         expect(yield* responses).toEqual({ rolled_back: 1 });
       }));
 
-    // MySQL commits a transaction before it alters a table, and has no
-    // deferred constraint to fail a commit with.
+    // MySQL commits a transaction before it alters a table.
     (backend.name === "MySQL" ? skip : test)(
       "rolls back when the response cannot be stored, and releases the key",
       () =>
@@ -601,8 +607,7 @@ for (const backend of backends) {
         }),
     );
 
-    // MySQL commits a transaction before it alters a table, and has no
-    // deferred constraint to fail a commit with.
+    // MySQL has no deferred constraint to fail a commit with.
     (backend.name === "MySQL" ? skip : test)(
       "releases the key when the commit fails, with nothing of the run kept",
       () =>
@@ -614,6 +619,23 @@ for (const backend of backends) {
           yield* dies("failCommit");
           expect(yield* runs).toBe(2);
           expect(yield* responses).toEqual({ rolled_back: 2 });
+        }),
+    );
+
+    (backend.name === "MySQL" ? test : skip)(
+      "stores nothing once MySQL has ended the transaction, and releases the key",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("endTransaction")).toContain(
+            "On MySQL, a deadlock ends the transaction",
+          );
+          // What ran after the transaction ended committed on its own: the
+          // handler's to answer for. The response was not stored with it.
+          expect(yield* orders).toEqual(["after"]);
+          expect(yield* keys).toEqual([]);
+
+          yield* dies("endTransaction");
+          expect(yield* runs).toBe(2);
         }),
     );
 

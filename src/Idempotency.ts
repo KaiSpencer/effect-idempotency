@@ -942,8 +942,9 @@ export interface TransactionalOptions<Requires>
  * sending an email, is not undone by a rollback, and runs again on a retry.
  * On PostgreSQL a statement that fails aborts the transaction, even when the
  * handler recovers from it: run such a statement in a nested
- * `sql.withTransaction`. On MySQL a statement that defines or alters a table
- * commits the transaction before it runs. A finalizer of the handler's scope runs after the
+ * `sql.withTransaction`. On MySQL a deadlock, or a statement that defines a
+ * table, ends the transaction, and what follows commits on its own: the
+ * response is then not stored, and the request dies. A finalizer of the handler's scope runs after the
  * transaction has ended, and cannot use it: use `sql.afterCommit` for SQL
  * that follows the commit.
  *
