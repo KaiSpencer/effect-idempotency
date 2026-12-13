@@ -97,6 +97,17 @@ const timed = <A, E>(
     }),
   );
 
+/**
+ * The transactional mode's write of a response, timed and traced as the
+ * store's `complete`.
+ */
+export const instrumentCompleteOwned =
+  <Args extends ReadonlyArray<unknown>, A, E>(
+    completeOwned: (...args: Args) => Effect.Effect<A, E>,
+  ) =>
+  (...args: Args): Effect.Effect<A, E> =>
+    timed("complete", completeOwned(...args));
+
 /** The store, with each call timed and traced. */
 export const instrumentStore = (
   store: IdempotencyStore["Service"],

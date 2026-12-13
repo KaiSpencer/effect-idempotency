@@ -17,6 +17,7 @@ import {
   Fiber,
   Latch,
   Layer,
+  Metric,
   Queue,
   Schema,
   type Scope,
@@ -64,6 +65,8 @@ const Outcome = Schema.Literals([
   "die",
   // Answers 402 with a response, not a failure.
   "answerError",
+  // Answers 402 with a response without a body.
+  "answerEmpty",
   "stream",
   // Sets a cookie as a change to the response made just before it is sent.
   "setCookie",
@@ -85,7 +88,9 @@ const Api = HttpApi.make("orders-test").add(
     .add(
       HttpApiEndpoint.post("create", "/orders", {
         headers: Schema.Struct({
-          "idempotency-key": IdempotencyKey.FromHeader,
+          // Optional, so that a test can leave it out where the layer
+          // makes it so.
+          "idempotency-key": Schema.optional(IdempotencyKey.FromHeader),
         }),
         payload: Schema.Struct({ id: Schema.String, outcome: Outcome }),
         success: Order,
@@ -150,6 +155,8 @@ const OrdersLive = HttpApiBuilder.group(
             return yield* new Declined();
           case "die":
             return yield* Effect.die(new Error("the handler died"));
+          case "answerEmpty":
+            return HttpServerResponse.empty({ status: 402 });
           case "answerError":
             return HttpServerResponse.text("refused", { status: 402 });
           case "stream":
@@ -236,18 +243,22 @@ const environment = (
 
 type Environment = Layer.Success<ReturnType<typeof environment>>;
 
-/** Sends an order with the key `k1` unless told otherwise. */
+/**
+ * Sends an order with the key `k1` unless told otherwise, or without a key
+ * when `key` is `null`.
+ */
 const create = (
   outcome: typeof Outcome.Type,
-  options?: { readonly id?: string; readonly key?: string },
+  options?: { readonly id?: string; readonly key?: string | null },
 ) =>
   Effect.gen(function* () {
     const api = yield* HttpApiTest.groups(Api, ["orders"]);
     const response = yield* api.orders.create({
       headers: {
-        "idempotency-key": IdempotencyKey.IdempotencyKey.make(
-          options?.key ?? "k1",
-        ),
+        "idempotency-key":
+          options?.key === null
+            ? undefined
+            : IdempotencyKey.IdempotencyKey.make(options?.key ?? "k1"),
       },
       payload: { id: options?.id ?? "order-1", outcome },
       responseMode: "response-only",
@@ -266,7 +277,7 @@ const create = (
  */
 const dies = (
   outcome: typeof Outcome.Type,
-  options?: { readonly id?: string; readonly key?: string },
+  options?: { readonly id?: string; readonly key?: string | null },
 ) =>
   Effect.map(Effect.exit(create(outcome, options)), (exit) => {
     if (Exit.isSuccess(exit) || !Cause.hasDies(exit.cause)) {
@@ -303,6 +314,44 @@ const keys = Effect.flatMap(sql, (client) =>
   ),
 ).pipe(Effect.orDie);
 
+/** A counter's series, by the value of `attribute`, leaving out zeros. */
+const seriesOf = (id: string, attribute: string) =>
+  Effect.map(Metric.snapshot, (snapshots) => {
+    const counts: Record<string, number> = {};
+    for (const snapshot of snapshots) {
+      if (snapshot.id !== id) continue;
+      const label = snapshot.attributes?.[attribute] ?? "";
+      const value =
+        snapshot.type === "Counter"
+          ? Number(snapshot.state.count)
+          : snapshot.type === "Histogram"
+            ? snapshot.state.count
+            : 0;
+      if (value > 0) counts[label] = (counts[label] ?? 0) + value;
+    }
+    return counts;
+  });
+
+/** What became of each claimed request's response, as the metrics count. */
+const responses = seriesOf("effect_idempotency_responses", "outcome");
+const requests = seriesOf("effect_idempotency_requests", "outcome");
+/** How many writes of a response were timed, by their outcome. */
+const completions = Effect.map(Metric.snapshot, (snapshots) => {
+  const counts: Record<string, number> = {};
+  for (const snapshot of snapshots) {
+    if (
+      snapshot.id !== "effect_idempotency_store_duration" ||
+      snapshot.attributes?.["operation"] !== "complete" ||
+      snapshot.type !== "Histogram" ||
+      snapshot.state.count === 0
+    )
+      continue;
+    const outcome = snapshot.attributes["outcome"] ?? "";
+    counts[outcome] = (counts[outcome] ?? 0) + snapshot.state.count;
+  }
+  return counts;
+});
+
 const runs = Effect.flatMap(Gate, (gate) => gate.runs);
 
 /**
@@ -328,7 +377,13 @@ for (const backend of backends) {
       tester(
         label,
         () =>
-          Effect.provide(Effect.suspend(self), environment(backend, options)),
+          Effect.provide(
+            Effect.suspend(self),
+            environment(backend, options),
+          ).pipe(
+            // The metrics of this test alone.
+            Effect.provideService(Metric.MetricRegistry, new Map()),
+          ),
         backend.timeout,
       );
     };
@@ -348,6 +403,9 @@ for (const backend of backends) {
         expect(retry.body).toBe(first.body);
         expect(yield* runs).toBe(1);
         expect(yield* orders).toEqual(["order-1"]);
+        // Written once, in the transaction, and timed as `complete`.
+        expect(yield* responses).toEqual({ stored: 1 });
+        expect(yield* completions).toEqual({ success: 1 });
       }));
 
     test("rolls back the writes of a handler that fails, and releases the key", () =>
@@ -360,6 +418,7 @@ for (const backend of backends) {
         expect((yield* create("decline")).status).toBe(402);
         expect(yield* runs).toBe(2);
         expect(yield* orders).toEqual([]);
+        expect(yield* responses).toEqual({ handler_failed: 2 });
       }));
 
     test("rolls back the writes of a handler that dies", () =>
@@ -375,6 +434,7 @@ for (const backend of backends) {
         expect(answer).toMatchObject({ status: 402, body: "refused" });
         expect(yield* orders).toEqual([]);
         expect(yield* keys).toEqual([]);
+        expect(yield* responses).toEqual({ error_status: 1 });
       }));
 
     test("rolls back a success it cannot store, and fails instead of sending it", () =>
@@ -385,6 +445,7 @@ for (const backend of backends) {
 
         expect(yield* dies("stream")).toContain("cannot store this response");
         expect(yield* runs).toBe(2);
+        expect(yield* responses).toEqual({ unstorable: 2 });
       }));
 
     test(
@@ -396,8 +457,81 @@ for (const backend of backends) {
           );
           expect(yield* orders).toEqual([]);
           expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ over_limit: 1 });
         }),
       { maxStoredBytes: 4 },
+    );
+
+    test(
+      "rolls back an error response over maxStoredBytes, and sends it",
+      () =>
+        Effect.gen(function* () {
+          const answer = yield* create("answerError");
+          expect(answer).toMatchObject({ status: 402, body: "refused" });
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ over_limit: 1 });
+        }),
+      { maxStoredBytes: 4, storeStatus: (status) => status < 500 },
+    );
+
+    test(
+      "rolls back an error response without a body, even one storeStatus stores",
+      () =>
+        Effect.gen(function* () {
+          expect((yield* create("answerEmpty")).status).toBe(402);
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ error_status: 1 });
+        }),
+      { storeStatus: (status) => status < 500 },
+    );
+
+    test(
+      "rolls back every success under a retention of zero",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("succeed")).toContain("retention");
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ not_stored: 1 });
+        }),
+      { retention: 0 },
+    );
+
+    test(
+      "rolls back a success when storeStatus throws, and sends an error response",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("succeed")).toContain("storeStatus");
+          const answer = yield* create("answerError", { key: "k2" });
+          expect(answer).toMatchObject({ status: 402, body: "refused" });
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({
+            not_stored: 1,
+            error_status: 1,
+          });
+        }),
+      {
+        storeStatus: () => {
+          throw new Error("storeStatus is broken");
+        },
+      },
+    );
+
+    test(
+      "runs a request without a key, where the key is optional, outside a transaction",
+      () =>
+        Effect.gen(function* () {
+          // Declined after its write: with no transaction, the write stays.
+          expect((yield* create("decline", { key: null })).status).toBe(402);
+          expect(yield* orders).toEqual(["order-1"]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* requests).toEqual({ skipped: 1 });
+          expect(yield* responses).toEqual({});
+        }),
+      { requireKey: false },
     );
 
     test(
@@ -412,6 +546,7 @@ for (const backend of backends) {
           const retry = yield* create("answerError");
           expect(retry).toMatchObject({ status: 402, replayed: true });
           expect(yield* runs).toBe(1);
+          expect(yield* responses).toEqual({ stored: 1 });
         }),
       { storeStatus: (status) => status < 500 },
     );
@@ -423,6 +558,7 @@ for (const backend of backends) {
           expect(yield* dies("succeed")).toContain("storeStatus");
           expect(yield* orders).toEqual([]);
           expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ not_stored: 1 });
         }),
       { storeStatus: (status) => status !== 200 },
     );
@@ -445,6 +581,7 @@ for (const backend of backends) {
         // The rollback undid the change of owner too, and the key was
         // released.
         expect(yield* keys).toEqual([]);
+        expect(yield* responses).toEqual({ rolled_back: 1 });
       }));
 
     // MySQL commits a transaction before it alters a table, and has no
@@ -456,6 +593,8 @@ for (const backend of backends) {
           yield* dies("breakStore");
           expect(yield* orders).toEqual([]);
           expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ rolled_back: 1 });
+          expect(yield* completions).toEqual({ failure: 1 });
 
           expect((yield* create("succeed", { key: "k2" })).status).toBe(200);
           expect(yield* orders).toEqual(["order-1"]);
@@ -474,6 +613,7 @@ for (const backend of backends) {
 
           yield* dies("failCommit");
           expect(yield* runs).toBe(2);
+          expect(yield* responses).toEqual({ rolled_back: 2 });
         }),
     );
 
@@ -528,6 +668,7 @@ for (const backend of backends) {
         }
         expect(yield* runs).toBe(1);
         expect(yield* orders).toEqual(["order-1"]);
+        expect(yield* responses).toEqual({ stored: 1 });
       }));
 
     if (!backend.serial) {
@@ -554,6 +695,7 @@ for (const backend of backends) {
             expect(yield* runs).toBe(2);
             expect(yield* orders).toEqual(["first"]);
             expect(yield* keys).toEqual([{ key: "k1", stored: true }]);
+            expect(yield* responses).toEqual({ stored: 1, rolled_back: 1 });
             expect((yield* create("succeed", { id: "first" })).body).toBe(
               answer.body,
             );

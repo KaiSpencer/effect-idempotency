@@ -19,6 +19,7 @@ import {
   storesStatus,
 } from "./execution.ts";
 import * as sqlStore from "./sqlStore.ts";
+import * as Telemetry from "./telemetry.ts";
 import * as StoredResponse from "./storedResponse.ts";
 
 /** What the transaction fails with to roll back once it has decided. */
@@ -55,8 +56,9 @@ export const make = Effect.fnUntraced(function* (
   SqlClient.SqlClient | SecureRandom.SecureRandom | Scope.Scope
 > {
   const sql = yield* SqlClient.SqlClient;
-  const { completeOwned, store } =
-    yield* sqlStore.makeWithCompleteOwned(options);
+  const owned = yield* sqlStore.makeWithCompleteOwned(options);
+  const store = owned.store;
+  const completeOwned = Telemetry.instrumentCompleteOwned(owned.completeOwned);
 
   const run = <E, R>({
     claim,
@@ -88,7 +90,7 @@ export const make = Effect.fnUntraced(function* (
           why: string,
         ): Effect.Effect<never, typeof rolledBack> =>
           response.status >= 400
-            ? rollBack({ _tag: "Discarded", response, outcome: "error_status" })
+            ? rollBack({ _tag: "Discarded", response, outcome })
             : rollBack({
                 _tag: "Failed",
                 outcome,
@@ -101,7 +103,7 @@ export const make = Effect.fnUntraced(function* (
 
         if (!(yield* storesStatus(settings, response.status))) {
           return yield* notStored(
-            "not_stored",
+            response.status >= 400 ? "error_status" : "not_stored",
             `storeStatus does not store the status ${response.status}.`,
           );
         }
@@ -130,26 +132,33 @@ export const make = Effect.fnUntraced(function* (
         // On PostgreSQL, a statement of the handler that failed aborts the
         // transaction, even when the handler went on, and this write is the
         // first to find out.
-        const owned = yield* completeOwned(
-          claim,
-          StoredResponse.make(response, kind.body),
-          retention,
-        ).pipe(
-          Effect.mapError(
-            (error) =>
+        const written = yield* Effect.exit(
+          completeOwned(
+            claim,
+            StoredResponse.make(response, kind.body),
+            retention,
+          ),
+        );
+        if (Exit.isFailure(written)) {
+          return yield* rollBack({
+            _tag: "Failed",
+            outcome: "rolled_back",
+            cause: Cause.die(
               new Error(
                 "effect-idempotency: Idempotency.layerTransactional could not store the response in the handler's transaction, so it was rolled back. On PostgreSQL, a statement that failed aborts the transaction even when the handler recovers from it: run such a statement in a nested sql.withTransaction, which makes it a savepoint.",
-                { cause: error },
+                { cause: Cause.squash(written.cause) },
               ),
-          ),
-          Effect.orDie,
-        );
+            ),
+          });
+        }
+        const owned = written.value;
         if (!owned) {
           yield* Effect.logWarning(
             "effect-idempotency: another request claimed the key before the transaction committed, so it was rolled back",
           );
           return yield* rollBack({
             _tag: "Failed",
+            outcome: "rolled_back",
             cause: Cause.fail(new IdempotencyKeyInProgress()),
           });
         }
@@ -159,7 +168,10 @@ export const make = Effect.fnUntraced(function* (
       return Effect.map(
         Effect.exit(Effect.orDie(sql.withTransaction(transaction))),
         Exit.match({
-          onFailure: (cause) => decided ?? { _tag: "Failed", cause },
+          // Without a decision, the transaction itself failed to begin or
+          // to commit, after a handler that succeeded.
+          onFailure: (cause) =>
+            decided ?? { _tag: "Failed", outcome: "rolled_back", cause },
           onSuccess: (outcome) => outcome,
         }),
       );

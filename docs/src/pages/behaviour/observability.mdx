@@ -61,6 +61,7 @@ a retry runs the handler again, side effects included.
 | `over_limit_retained` | as `over_limit`, under `unstorableResponse: "retain"`: the key is kept.                                                             |
 | `stream_failed`       | was a stream that failed, or that was interrupted when the layer was released.                                                      |
 | `stream_abandoned`    | was a stream its client had left, still running when `lockExpiry` had passed.                                                       |
+| `rolled_back`         | under `layerTransactional`, was to be stored, but its transaction did not commit with it. See below.                                |
 
 A streamed response is counted when the middleware has read it to the end,
 which can be after the client has. See [Streams and uploads](/behaviour/streams).
@@ -75,12 +76,25 @@ then counted `over_limit_retained`, `unstorable` is counted
 its end did not finish, so its key is still released. See
 [Limits](/behaviour/limits).
 
+Under [transactional mode](/stores/transactions) the outcomes mean the same,
+with these differences. A response that is not stored rolls the handler's
+writes back, and the key is released: a success then dies as a `500` and an
+error response is sent, both counted by the reason, as above. A streamed
+success cannot be stored there, and is counted `unstorable`. `"retain"`
+keeps nothing, so the `_retained` outcomes do not occur. `rolled_back`
+counts a response that was to be stored but did not commit: another request
+had taken the key over after its lock expired, and the request answered
+`409`; or the response could not be written, or the transaction could not
+begin or commit, and the request died as a `500`. Its key is released, or
+is the other request's.
+
 ### Store calls
 
 Each call to the store is timed, whatever the store, by `operation`
 (`claim`, `complete` or `release`) and `outcome` (`success` or `failure`).
-The count of a `failure` series is the number of failures, so it is the one
-to alert on: a failed `claim` is a request that died.
+Under transactional mode the write of the response in the transaction counts
+as `complete`. The count of a `failure` series is the number of failures, so
+it is the one to alert on: a failed `claim` is a request that died.
 
 ### Locks that expired
 
@@ -93,7 +107,8 @@ that time and run the handler a second time. See
 The store does not say whether a claim took a key over from an expired claim,
 so the takeover itself is not counted; this is the case that allows one. Nor
 does it say when it ignores the response of a claim that was taken over, so
-that response still counts as `stored`. A `stream_abandoned` response is
+that response still counts as `stored`; under transactional mode it is
+counted `rolled_back`. A `stream_abandoned` response is
 always counted here too, since a stream is abandoned at `lockExpiry`. When it
 is not zero, raise `lockExpiry` above the slowest handler.
 
