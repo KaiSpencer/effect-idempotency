@@ -97,12 +97,13 @@ each store call. See [Metrics and tracing](/behaviour/observability).
 
 The options of [`layer`](#layer).
 
-| Option           | Type                              | Default       | Description                                                                |
-| ---------------- | --------------------------------- | ------------- | -------------------------------------------------------------------------- |
-| `scope`          | `Effect.Effect<string, never, R>` | Required      | Who a key belongs to, read once per request. `R` is what `requires` names. |
-| `retention`      | `Duration.Input`                  | `"24 hours"`  | How long a stored response is replayed.                                    |
-| `lockExpiry`     | `Duration.Input`                  | `"5 minutes"` | How long a request may hold a key before another request may take it.      |
-| `maxStoredBytes` | `ByteSize.Input`                  | `"1 MiB"`     | The largest response body that is stored.                                  |
+| Option               | Type                              | Default       | Description                                                                |
+| -------------------- | --------------------------------- | ------------- | -------------------------------------------------------------------------- |
+| `scope`              | `Effect.Effect<string, never, R>` | Required      | Who a key belongs to, read once per request. `R` is what `requires` names. |
+| `retention`          | `Duration.Input`                  | `"24 hours"`  | How long a stored response is replayed.                                    |
+| `lockExpiry`         | `Duration.Input`                  | `"5 minutes"` | How long a request may hold a key before another request may take it.      |
+| `maxStoredBytes`     | `ByteSize.Input`                  | `"1 MiB"`     | The largest response body that is stored.                                  |
+| `unstorableResponse` | `"release" \| "retain"`           | `"release"`   | What happens to the key of a success whose response is not stored.         |
 
 - **`scope`**: a key is unique within its scope, so two callers that send the
   same key do not see each other's responses. Return the caller's id on an API
@@ -114,9 +115,15 @@ The options of [`layer`](#layer).
   so make it longer than the slowest handler. See
   [Disconnects and failures](/behaviour/failures#a-process-that-dies).
 - **`maxStoredBytes`**: a larger response is sent whole but not stored, and its
-  key is released, so a retry runs the handler again. It applies to streamed
-  responses too, and bounds the memory their copy takes. See
+  key is released, so a retry runs the handler again, unless
+  `unstorableResponse` is `"retain"`. It applies to streamed responses too,
+  and bounds the memory their copy takes. See
   [Streams and uploads](/behaviour/streams#the-size-limit).
+- **`unstorableResponse`**: with `"retain"`, a request that succeeded with a
+  response over `maxStoredBytes`, or whose body is a file or form data, keeps
+  its key for the `retention`, and a retry fails with
+  `IdempotencyKeyResponseUnavailable` without running the handler. See
+  [What is stored](/behaviour/stored-responses#keeping-the-key-of-a-response-that-is-not-stored).
 
 A `Duration.Input` is, for example, a `Duration`, a number of milliseconds, or
 a string such as `"30 seconds"`. A `ByteSize.Input` is, for example, a number
@@ -156,7 +163,7 @@ See [Streams and uploads](/behaviour/streams#leaving-the-body-out-of-the-fingerp
 
 ## errors
 
-The errors every idempotency middleware declares, as a tuple of the four
+The errors every idempotency middleware declares, as a tuple of the five
 classes of [`IdempotencyError`](/reference/idempotency-error). `Errors` is its
 type.
 
@@ -167,7 +174,7 @@ Idempotency.errors;
 //          ^?
 ```
 
-`Service` passes it as the middleware's `error`, which is what puts the four
+`Service` passes it as the middleware's `error`, which is what puts the five
 problems in the OpenAPI document and in a generated client's error channel.
 
 ## replayedHeader

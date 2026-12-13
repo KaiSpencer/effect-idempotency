@@ -34,8 +34,10 @@ Nothing is stored and the key is released when:
 - the handler answers `400` or above,
 - the request is refused before the handler, as one that fails validation or
   has an unsupported content type is,
-- the response body is over `maxStoredBytes`, 1 MiB by default,
-- the response body is a file or form data,
+- the response body is over `maxStoredBytes`, 1 MiB by default, unless
+  `unstorableResponse` is `"retain"`,
+- the response body is a file or form data, unless `unstorableResponse` is
+  `"retain"`,
 - the response body is a stream, and the stream fails,
 - the response body is a stream whose client has gone, and the middleware
   gives it up: see
@@ -52,6 +54,70 @@ the failure.
 A response whose body is a stream is stored once the stream has ended, and a
 retry is answered `409` until then. See
 [Streams and uploads](/behaviour/streams) for streams and the size limit.
+
+## Keeping the key of a response that is not stored
+
+The handler of a request whose response is too large to store, or is a file or
+form data, has succeeded, and its side effects have happened. By default its
+key is released all the same, so a retry runs them again. With
+`unstorableResponse: "retain"`, the key is kept instead, as completed, without
+the response:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Server.ts
+import { Effect } from "effect";
+import { Idempotency } from "effect-idempotency";
+import { CurrentUser, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
+  scope: Effect.map(CurrentUser, (user) => user.id),
+  unstorableResponse: "retain",
+});
+```
+
+The first client still receives the whole response. A retry with the same
+request is then answered `410`
+[`IdempotencyKeyResponseUnavailable`](/errors#idempotency-key-response-unavailable),
+a typed error in a generated client, and the handler does not run.
+
+- **What is kept** is that the request succeeded, the status of its response,
+  and why the response was not stored, for `retention`, counted from when the
+  handler finished, or its streamed response ended. After that the key is new.
+- **The checks come first**: a different request with the key is answered
+  `422`, and a retry sent while the first request runs `409`, as for any key.
+- **Only a success is kept**. A handler that fails or dies, or answers `400`
+  or above, has its key released, as without the option.
+- **A streamed response** is read to the end, as one within the limit is, and
+  its key is kept once the stream has ended, whether or not its client stayed.
+  A stream that fails, or that nobody reads past `lockExpiry`, did not finish:
+  its key is released. See
+  [A stream nobody reads](/behaviour/streams#a-stream-nobody-reads).
+- **A file or form data body** is sent by the server after the middleware has
+  returned, so the middleware cannot see it fail. Its key is kept as soon as
+  the handler returns it: a body that fails part way through, such as a file
+  that cannot be read, still leaves the key kept, and a retry is answered
+  `410`. Use `"retain"` only where such a body is not expected to fail, or
+  stream it with `HttpServerResponse.stream`, whose failure the middleware
+  does see.
+- **A store that fails** to keep the record is logged, and the key stays
+  claimed until `lockExpiry`, as for a response that cannot be stored.
+
+### Compatibility
+
+The record is kept as a stored response, with the field `notStored` added, so
+neither store changes: the SQL store's table needs no migration, and any store
+that writes [`StoredResponse`](/reference/idempotency-store#storedresponse)
+down with its schema keeps it.
+
+The rest of the record is the `410` problem itself, never the response. So a
+server on an earlier version that shares the store, or a store of your own
+that drops the field, replays that problem to a retry, not an empty success.
+A record written under `"retain"` is answered `410` by a server with
+`"release"` too, until its retention is over, so turning the option off does
+not run those handlers again.
 
 ## Changes made to the response after the handler
 

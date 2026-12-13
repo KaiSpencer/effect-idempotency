@@ -22,6 +22,7 @@ import {
   idempotencyScenarios,
   resume,
 } from "./scenarios.ts";
+import { unstorableScenarios } from "./unstorableScenarios.ts";
 
 /** Sends the request to the server the client points at. */
 const on =
@@ -49,6 +50,11 @@ for (const backend of backends) {
   idempotencyScenarios(
     `Bun.serve with layerSql on ${backend.name}`,
     serve(layerSqlOn(backend)),
+  );
+  unstorableScenarios(
+    `Bun.serve with layerSql on ${backend.name}`,
+    (options) => serve(layerSqlOn(backend), options),
+    backend.timeout,
   );
 
   describe(`two servers with layerSql on ${backend.name}`, () => {

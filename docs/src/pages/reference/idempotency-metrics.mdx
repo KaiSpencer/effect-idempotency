@@ -26,7 +26,7 @@ exporter reports it.
 
 `effect_idempotency_requests`, an incremental counter with the attribute
 `outcome`: one of `claimed`, `replayed`, `in_progress`, `mismatch`,
-`missing_key`, `invalid_key` and `store_error`. Each request that reaches the
+`unavailable`, `missing_key`, `invalid_key` and `store_error`. Each request that reaches the
 middleware adds one.
 
 ```ts twoslash
@@ -40,7 +40,8 @@ const counter = IdempotencyMetrics.requests;
 
 `effect_idempotency_responses`, an incremental counter with the attribute
 `outcome`: one of `stored`, `store_error`, `handler_failed`, `error_status`,
-`unstorable`, `over_limit`, `stream_failed` and `stream_abandoned`. Each
+`unstorable`, `over_limit`, `unstorable_retained`, `over_limit_retained`,
+`stream_failed` and `stream_abandoned`. Each
 `claimed` request adds one, once the middleware is done with its response: for
 a streamed response, when it has read the stream.
 

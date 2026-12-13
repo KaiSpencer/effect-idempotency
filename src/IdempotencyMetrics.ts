@@ -34,6 +34,9 @@ import { Metric } from "effect";
  *   request failed with `IdempotencyKeyInProgress`.
  * - `mismatch`: the key was used before with another request, and the
  *   request failed with `IdempotencyKeyMismatch`.
+ * - `unavailable`: the key's first request succeeded with a response that
+ *   was not stored, kept under `unstorableResponse: "retain"`, and the
+ *   request failed with `IdempotencyKeyResponseUnavailable`.
  * - `missing_key`: there was no `Idempotency-Key` header.
  * - `invalid_key`: the header was not a valid key.
  * - `store_error`: the store failed to claim the key, so the request died.
@@ -43,6 +46,7 @@ export type RequestOutcome =
   | "replayed"
   | "in_progress"
   | "mismatch"
+  | "unavailable"
   | "missing_key"
   | "invalid_key"
   | "store_error";
@@ -53,6 +57,7 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
   "replayed",
   "in_progress",
   "mismatch",
+  "unavailable",
   "missing_key",
   "invalid_key",
   "store_error",
@@ -60,21 +65,28 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
 
 /**
  * What became of the response of a `claimed` request, in the `outcome`
- * attribute of {@link responses}. Only `stored` keeps the key; every other
- * outcome but `store_error` releases it, so a retry runs the handler again.
+ * attribute of {@link responses}. Only `stored` and the two `_retained`
+ * outcomes keep the key; every other outcome but `store_error` releases it,
+ * so a retry runs the handler again.
  *
  * - `stored`: the store accepted the response. For a streamed response,
  *   once the stream had ended. A store ignores the response of a claim
  *   another request has taken over since, and says nothing, so such a
  *   response is counted here too, and in {@link lockExpired}.
- * - `store_error`: the store failed to write it. The key stays claimed until
- *   `lockExpiry`. The first write counts: if it fails and the write made
- *   when the handler's changes reach the response succeeds, the response is
- *   stored but counted here.
+ * - `store_error`: the store failed to write it, or, under
+ *   `unstorableResponse: "retain"`, the record kept in its place. The key
+ *   stays claimed until `lockExpiry`. The first write counts: if it fails
+ *   and the write made when the handler's changes reach the response
+ *   succeeds, the response is stored but counted here.
  * - `handler_failed`: the handler failed or died.
  * - `error_status`: the handler answered with a status of 400 or above.
  * - `unstorable`: the body was a file or form data.
  * - `over_limit`: the body, streamed or not, was over `maxStoredBytes`.
+ * - `unstorable_retained`, `over_limit_retained`: as `unstorable` and
+ *   `over_limit`, under `unstorableResponse: "retain"`: the store accepted
+ *   the record that the request succeeded, without its response, and a retry
+ *   fails with `IdempotencyKeyResponseUnavailable`. A streamed one is counted
+ *   once the stream had ended.
  * - `stream_failed`: the stream failed, or was interrupted when the layer
  *   was released.
  * - `stream_abandoned`: the client had gone and the stream was still running
@@ -87,6 +99,8 @@ export type ResponseOutcome =
   | "error_status"
   | "unstorable"
   | "over_limit"
+  | "unstorable_retained"
+  | "over_limit_retained"
   | "stream_failed"
   | "stream_abandoned";
 
@@ -98,6 +112,8 @@ export const responseOutcomes: ReadonlyArray<ResponseOutcome> = [
   "error_status",
   "unstorable",
   "over_limit",
+  "unstorable_retained",
+  "over_limit_retained",
   "stream_failed",
   "stream_abandoned",
 ];

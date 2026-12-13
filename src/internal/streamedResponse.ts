@@ -17,11 +17,13 @@ import { HttpBody, HttpServerResponse } from "effect/http";
  * - When the client goes, or the response it is sent is another one, the
  *   queue is shut down and the fiber reads on alone, keeping the copy only.
  * - When the stream ends within `maxBytes`, `onEnd` gets the copy. When it
- *   fails, or goes over `maxBytes`, `onDiscard` runs.
+ *   ends over `maxBytes`, `onTooLarge` runs if it is given. When it fails, or
+ *   goes over `maxBytes` without `onTooLarge`, `onDiscard` runs.
  *
  * A stream nobody reads is not read for ever: once the client has gone, the
- * fiber stops when the stream goes over `maxBytes`, since it cannot be stored,
- * or when `abandonAfter` ends, and `onDiscard` runs.
+ * fiber stops when `abandonAfter` ends, or, without `onTooLarge`, when the
+ * stream goes over `maxBytes`, since then nothing is kept of it. Then
+ * `onDiscard` runs.
  *
  * What the stream reads from, such as a database cursor the handler opened,
  * lives in `scope`. The server would close the request's scope when the
@@ -37,7 +39,16 @@ export interface Options {
   readonly fibers: FiberSet.FiberSet;
   /** Gets the body once the stream has ended, if it is within `maxBytes`. */
   readonly onEnd: (body: Uint8Array) => Effect.Effect<void>;
-  /** Runs when the stream fails, is stopped, or goes over `maxBytes`. */
+  /**
+   * Runs when the stream ends over `maxBytes`. With it, a stream over the
+   * limit is still read to the end, whoever reads it, so that how it ended is
+   * known; without it, `onDiscard` runs instead.
+   */
+  readonly onTooLarge?: Effect.Effect<void> | undefined;
+  /**
+   * Runs when the stream fails or is stopped, or goes over `maxBytes` without
+   * `onTooLarge`.
+   */
   readonly onDiscard: (reason: DiscardReason) => Effect.Effect<void>;
   /**
    * The scope the stream's resources live in. It is closed after `onEnd` or
@@ -109,10 +120,13 @@ export const make = Effect.fnUntraced(function* (
   });
 
   // Ends once nobody reads the response and keeping it is no longer possible
-  // or no longer worth it.
+  // or no longer worth it. With `onTooLarge` the end of a stream over the
+  // limit is still worth reading to: it tells a success from a failure.
   const abandoned = Effect.andThen(
     Deferred.await(detached),
-    Effect.raceFirst(Deferred.await(overLimit), options.abandonAfter),
+    options.onTooLarge === undefined
+      ? Effect.raceFirst(Deferred.await(overLimit), options.abandonAfter)
+      : options.abandonAfter,
   );
 
   const settle = (exit: Exit.Exit<boolean, unknown>) => {
@@ -123,13 +137,18 @@ export const make = Effect.fnUntraced(function* (
       );
     const kept = chunks;
     // The stream was stopped. The queue is already shut down. Once the stream
-    // is over `maxBytes`, it is stopped for that as soon as nobody reads it.
+    // is over `maxBytes`, it is stopped for that as soon as nobody reads it,
+    // unless `onTooLarge` is given: then only `abandonAfter` stops it.
     if (!exit.value)
-      return options.onDiscard(kept === undefined ? "overLimit" : "abandoned");
+      return options.onDiscard(
+        kept === undefined && options.onTooLarge === undefined
+          ? "overLimit"
+          : "abandoned",
+      );
     return Effect.andThen(
       Queue.end(queue),
       kept === undefined
-        ? options.onDiscard("overLimit")
+        ? (options.onTooLarge ?? options.onDiscard("overLimit"))
         : options.onEnd(concat(kept, size)),
     );
   };
