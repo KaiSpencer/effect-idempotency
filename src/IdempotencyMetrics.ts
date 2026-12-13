@@ -102,6 +102,11 @@ export const requestOutcomes: ReadonlyArray<RequestOutcome> = [
  *   was released.
  * - `stream_abandoned`: the client had gone and the stream was still running
  *   when `lockExpiry` had passed, so the middleware stopped reading it.
+ * - `rolled_back`: under `Idempotency.layerTransactional`, the handler
+ *   succeeded with a response to store, but its transaction did not commit
+ *   with it: another request had taken the key, which then answers for it,
+ *   or the response could not be written, or the transaction could not
+ *   begin or commit, and the key is released.
  */
 export type ResponseOutcome =
   | "stored"
@@ -114,7 +119,8 @@ export type ResponseOutcome =
   | "unstorable_retained"
   | "over_limit_retained"
   | "stream_failed"
-  | "stream_abandoned";
+  | "stream_abandoned"
+  | "rolled_back";
 
 /** Every {@link ResponseOutcome}. */
 export const responseOutcomes: ReadonlyArray<ResponseOutcome> = [
@@ -129,6 +135,7 @@ export const responseOutcomes: ReadonlyArray<ResponseOutcome> = [
   "over_limit_retained",
   "stream_failed",
   "stream_abandoned",
+  "rolled_back",
 ];
 
 /** A call the middleware makes to the store, in the `operation` attribute. */

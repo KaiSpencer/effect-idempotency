@@ -75,9 +75,8 @@ transaction, and its writes are not rolled back.
 ## How a request is answered
 
 The key is claimed first, on its own, and the claim commits before the
-handler runs. Then, in one transaction:
-
-The transaction commits only with the response stored in it.
+handler runs. The handler then runs in one transaction, which commits only
+with the response stored in it:
 
 | The handler                                                    | The transaction | The key  | The request       |
 | -------------------------------------------------------------- | --------------- | -------- | ----------------- |
@@ -148,9 +147,9 @@ then gets the stored response.
   they run on the client fails. Use `sql.afterCommit` for SQL that should
   follow the commit.
 - **Only a response in memory can be stored in the transaction.** A
-  streamed body, a file, form data, or a body over `maxStoredBytes`, rolls
-  the transaction back and answers `500`. Use `layer` for endpoints that
-  stream their response.
+  success with a streamed body, a file, form data, or a body over
+  `maxStoredBytes`, rolls the transaction back and answers `500`. Use
+  `layer` for endpoints that stream their response.
 - **Changes made to the response after the handler** are stored after the
   commit. A change the handler registers to be made just before the response
   is sent, as `HttpApiBuilder.securitySetCookie` does, is stored the way
