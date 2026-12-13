@@ -5,10 +5,9 @@ key lets it ask again: the same key gets the first response back. That works
 only if every retry sends the same key, and only for a retry the server can
 tell apart from a new request. `IdempotencyClient` does both.
 
-:::info[Not in a published version yet]
-`IdempotencyClient` is merged and will be in the next release. Until then it
-runs against the [repository](https://github.com/KaiSpencer/effect-idempotency)
-only.
+:::info[Not in 0.1.0]
+Version 0.1.0 has no `IdempotencyClient`. On 0.1.0, send the key by hand as
+[Errors](/errors#handling-them-in-a-client) shows.
 :::
 
 ## The key belongs outside the retry

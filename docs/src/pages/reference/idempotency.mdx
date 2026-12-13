@@ -154,7 +154,7 @@ of bytes, or a string such as `"512 KiB"` or `"10 MiB"`.
 Provides an idempotency middleware declared with [`Service`](#service) whose
 handler runs in a transaction of the `SqlClient`, with its response stored in
 that same transaction. The result is a layer that requires a `SqlClient` of
-PostgreSQL or SQLite, and no `IdempotencyStore`.
+PostgreSQL, MySQL or SQLite, and no `IdempotencyStore`.
 
 ```ts twoslash
 // @filename: Api.ts

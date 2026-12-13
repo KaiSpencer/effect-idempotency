@@ -1,0 +1,140 @@
+# Redis store [Keys in Redis, through Effect's Redis service]
+
+`IdempotencyStore.layerRedis()` keeps the keys in Redis. Every server that
+shares the Redis shares the keys, and Redis removes each one itself when
+nobody will read it again.
+
+## Requirements
+
+`layerRedis` needs the `Redis` service of `effect/persistence`, which Effect's
+platform packages provide:
+
+- `BunRedis.layer` of `@effect/platform-bun`, on Bun's built-in client.
+- `NodeRedis.layer` of `@effect/platform-node`, on
+  [`redis`](https://www.npmjs.com/package/redis) (node-redis).
+
+The package itself depends on neither: the application picks the client.
+Effect marks `Redis` unstable, so a new Effect version can change it before
+this package does.
+
+Redis must:
+
+- **run Lua scripts**, through `SCRIPT LOAD` and `EVALSHA`. Redis 4.0 or later
+  does, and so does Valkey. A proxy or a hosted service that turns scripting
+  off cannot hold the keys.
+- **not evict the keys.** Set `maxmemory-policy noeviction`. Every key the
+  store writes has a TTL, so a `volatile-*` policy evicts them as readily as
+  an `allkeys-*` one, and a key evicted before its time lets a retry run the
+  handler again.
+
+## Setup
+
+Provide the store to the middleware, and the Redis client to the store:
+
+```ts twoslash
+// @filename: Api.ts
+// [!include ~/snippets/Api.ts]
+
+// @filename: Server.ts
+import { Effect, Layer } from "effect";
+import { Idempotency, IdempotencyStore } from "effect-idempotency";
+import { CurrentUser, PaymentIdempotency } from "./Api.ts";
+// ---cut---
+import { BunRedis } from "@effect/platform-bun";
+
+const PaymentIdempotencyLive = Idempotency.layer(PaymentIdempotency, {
+  scope: Effect.map(CurrentUser, (user) => user.id),
+}).pipe(
+  Layer.provide(IdempotencyStore.layerRedis()),
+  Layer.provide(BunRedis.layer({ url: "redis://localhost:6379" })),
+);
+```
+
+On Node, `NodeRedis.layer({ url })` takes the place of `BunRedis.layer`. An
+application that already provides `Redis` gives the store the same one.
+
+### A prefix
+
+Every key the store writes starts with `effect-idempotency:`. Pass `prefix`
+for another, to keep the keys of two applications on one Redis apart:
+
+```ts twoslash
+import { IdempotencyStore } from "effect-idempotency";
+// ---cut---
+const StoreLive = IdempotencyStore.layerRedis({ prefix: "payments" });
+```
+
+## The keys
+
+Each idempotency key is one Redis key, a hash, named after the prefix, the
+scope and the key, as JSON:
+
+```txt
+effect-idempotency:["user_123","a1b2c3"]
+```
+
+| Field         | Holds                                                |
+| ------------- | ---------------------------------------------------- |
+| `fingerprint` | The fingerprint of the request that claimed the key. |
+| `token`       | A new UUID for every claim.                          |
+| `expires_at`  | Milliseconds since the epoch, as a decimal string.   |
+| `response`    | The response as JSON. Absent while the request runs. |
+
+`expires_at` is when the lock expires while there is no `response`, and when
+the retention ends after. The response is the JSON of
+`IdempotencyStore.StoredResponse`, its body in base64, so a stored body takes
+a third more room than it has bytes.
+
+Redis compares key names byte for byte, so keys and scopes that differ only in
+case or in trailing spaces stay apart.
+
+## How it works
+
+### Claiming a key
+
+Each operation is a Lua script that reads and writes one key. Redis runs
+nothing else while a script runs, so of two servers that ask for a free key at
+the same moment only one gets it. The store loads its scripts once and runs
+them by their hash; when Redis has forgotten them, after a restart, a failover
+or `SCRIPT FLUSH`, it loads them again.
+
+A script touches one key, as a Redis Cluster requires. But neither
+`BunRedis` nor `NodeRedis` connects to a cluster: they talk to one server, a
+primary or a proxy in front of a cluster.
+
+That holds while the claim's lock has not expired. After `lockExpiry` another
+request can take the key, even if the first is still running: see
+[A process that dies](/behaviour/failures#a-process-that-dies).
+
+### Old keys
+
+Nothing sweeps: the store gives every key a TTL, and Redis removes it.
+
+- A response is removed when its retention is over.
+- A claim that never finished, which is what a process that died leaves
+  behind, is removed once its lock has been expired for 24 hours. Until then
+  the request that made it can still store its response, if nobody has taken
+  the key.
+
+The layer starts no fiber.
+
+### Clocks
+
+Whether a lock or a retention is over is decided by the `Clock` of the server
+that asks, against the `expires_at` the server that wrote it set, as in the
+[SQL store](/stores/sql#clocks). Keep the servers' clocks within a small part
+of `lockExpiry` and of `retention` of each other. Redis's own clock only
+decides when it removes a key nobody will read again.
+
+## Limits
+
+- **Durability is Redis's.** A key written just before Redis stops, and not
+  yet in its append-only file, is lost, and so is one written to a primary
+  just before a failover, before the replica had it. A retry of that request
+  runs the handler again. Turn on `appendonly` for the first; the second is
+  how Redis replication works.
+- **No transactions.** The store's writes are not part of the handler's
+  database transaction: [transactional mode](/stores/transactions) needs the
+  SQL store.
+- If Redis is down, so is every endpoint that carries the middleware: see
+  [A store that fails](/behaviour/failures#a-store-that-fails).

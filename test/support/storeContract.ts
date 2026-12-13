@@ -192,6 +192,23 @@ export const storeContract = (
         expect((yield* claim("k", { scope: "alice" }))._tag).toBe("InProgress");
       }));
 
+    // A database that compares text by a collation would take some of these
+    // for one another: case, trailing spaces, and the two ways Unicode has
+    // of writing "ö".
+    test("tells apart keys and scopes that differ only in case, trailing spaces or normalization", () =>
+      Effect.gen(function* () {
+        for (const key of ["k", "K", "k ", " k", "k  "]) {
+          expect((yield* claim(key))._tag).toBe("Claimed");
+        }
+        for (const scope of ["Scope", "scope ", "sc\u00f6pe", "sco\u0308pe"]) {
+          expect((yield* claim("k", { scope }))._tag).toBe("Claimed");
+        }
+        expect((yield* claim("k "))._tag).toBe("InProgress");
+        expect((yield* claim("k", { scope: "sco\u0308pe" }))._tag).toBe(
+          "InProgress",
+        );
+      }));
+
     test("completes and releases a key in its own scope only", () =>
       Effect.gen(function* () {
         const store = yield* IdempotencyStore.IdempotencyStore;

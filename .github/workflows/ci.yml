@@ -18,10 +18,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # The SQL store is tested against a real server as well as the databases
+    # The SQL store is tested against real servers as well as the databases
     # that run inside `bun test`: only a server runs statements at the same
-    # time. With `CI` set, the tests fail if the URL below is missing, so
-    # they cannot be left out unnoticed. The image is pinned like the actions.
+    # time. MySQL runs only as a server, and so does Redis. With `CI` set,
+    # the tests fail if a URL below is missing, so they cannot be left out
+    # unnoticed. Each test works in a database or under a key prefix of its
+    # own. The images are pinned like the actions.
     services:
       postgres:
         image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -34,8 +36,30 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      mysql:
+        image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+        env:
+          MYSQL_ROOT_PASSWORD: mysql
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pmysql"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+      redis:
+        image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     env:
       TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
+      TEST_MYSQL_URL: mysql://root:mysql@127.0.0.1:3306/mysql
+      TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

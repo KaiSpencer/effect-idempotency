@@ -70,6 +70,7 @@ the page that explains it.
 9. **A transaction middleware goes inside the idempotency middleware.** See
    [SQL store](/stores/sql#transactions).
 
-`IdempotencyClient` is merged but not in a published version yet, 0.1.0
-being the latest. The Redis store does not exist yet: see the
-[roadmap](/roadmap). Do not import it.
+Version 0.1.0, the latest published, has neither `IdempotencyClient`,
+`IdempotencyStore.layerRedis`, MySQL in `IdempotencyStore.layerSql`, nor
+`Idempotency.layerTransactional`. On 0.1.0, do not import them: send the key
+by hand, and keep to the memory, PostgreSQL and SQLite stores.

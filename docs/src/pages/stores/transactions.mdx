@@ -13,7 +13,7 @@ is:
   took, has its writes rolled back. Only one of the two commits.
 
 It keeps the keys in the same table as the [SQL store](/stores/sql), on
-PostgreSQL or SQLite.
+PostgreSQL, MySQL or SQLite.
 
 ## Setup
 
@@ -104,8 +104,9 @@ failure did commit, the stored response stays, and a retry gets it.
 
 ### Other requests with the key
 
-The claim is visible as soon as it is made, so on PostgreSQL another request
-with the key is answered `409` while the handler runs, as with `layer`.
+The claim is visible as soon as it is made, so on PostgreSQL and MySQL
+another request with the key is answered `409` while the handler runs, as
+with `layer`.
 
 Effect's SQLite and PGlite clients have one connection, which the
 transaction holds. There another request with the key waits for the
@@ -141,6 +142,14 @@ then gets the stored response.
   handler recovers from, such as an insert that may break a unique
   constraint, in a nested `sql.withTransaction`: it becomes a savepoint, and
   only it is rolled back.
+- **On MySQL, a deadlock or a statement that defines a table ends the
+  transaction.** A deadlock rolls the whole transaction back. A statement
+  such as `CREATE TABLE` or `ALTER TABLE` commits it before it runs. Either
+  way, every statement after it commits on its own, and nothing undoes it.
+  The middleware then finds the transaction ended: it stores no response,
+  releases the key and answers `500`. So keep such statements out of a
+  transactional handler, and let a deadlock's error fail the handler, not
+  retry the statement inside it.
 - **The handler's finalizers run after the transaction.** What the handler
   registers with `Effect.addFinalizer` or `Effect.acquireRelease`, and fibers
   it forks into its scope, run after the commit or rollback, and a statement
@@ -157,15 +166,18 @@ then gets the stored response.
   response is still sent and the failure logged, and a replay lacks the
   change.
 - **The transaction lasts as long as the handler.** It holds a connection,
-  and on PostgreSQL the rows the handler wrote stay locked until it ends.
+  and on PostgreSQL and MySQL the rows the handler wrote stay locked until
+  it ends.
   Keep slow work, and calls to other services, out of a transactional
   handler where you can.
 - **The isolation level is the database's default**, as the client's own
-  `BEGIN` leaves it: `READ COMMITTED` on PostgreSQL unless the server or
-  role sets another. A serialization failure is not retried: the transaction
-  rolls back, the key is released and the request answers `500`, so the
-  client's retry runs the handler again.
+  `BEGIN` leaves it: `READ COMMITTED` on PostgreSQL and `REPEATABLE READ` on
+  MySQL, unless the server or role sets another. A serialization failure, or
+  a deadlock on MySQL, is not retried: the transaction rolls back, the key is
+  released and the request answers `500`, so the client's retry runs the
+  handler again.
 - **A middleware that opens a transaction** must run inside the idempotency
   middleware, not around it, or the claim is part of that transaction and
   other requests cannot see it.
-- PostgreSQL and SQLite only, as the [SQL store](/stores/sql#limits).
+- PostgreSQL, MySQL 8.0 or later, and SQLite only, as the
+  [SQL store](/stores/sql#limits).

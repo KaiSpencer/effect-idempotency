@@ -8,12 +8,17 @@
  *   checks the Postgres dialect wherever `bun test` runs, but it has one
  *   connection, so nothing on it happens at the same time.
  * - **PostgreSQL**: a server, when `TEST_POSTGRES_URL` names one, through a
- *   pool of connections. This is the only one where statements truly race.
- *   CI sets the variable; see CONTRIBUTING.md to run one locally.
+ *   pool of connections.
+ * - **MySQL**: a server, when `TEST_MYSQL_URL` names one, through a pool of
+ *   connections.
+ *
+ * Only on the two servers do statements truly race. CI sets both variables;
+ * see CONTRIBUTING.md to run the servers locally.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MysqlClient } from "@effect/sql-mysql2";
 import { PgClient } from "@effect/sql-pg";
 import { PgliteClient } from "@effect/sql-pglite";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
@@ -140,27 +145,70 @@ const postgres = (url: string): Backend => ({
   }),
 });
 
+const mysqlUrl = process.env.TEST_MYSQL_URL;
+
+// A database for each test, which is what MySQL calls a schema.
+const mysql = (url: string): Backend => ({
+  name: "MySQL",
+  serial: false,
+  modelRuns: 30,
+  timeout: 30_000,
+  database: Effect.gen(function* () {
+    const database = nextSchema();
+    const admin = Layer.orDie(
+      MysqlClient.layer({ url: Redacted.make(url), maxConnections: 1 }),
+    );
+    const run = (
+      statement: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown>,
+    ) =>
+      Effect.flatMap(SqlClient.SqlClient, statement).pipe(
+        Effect.provide(admin),
+        Effect.orDie,
+      );
+    yield* Effect.acquireRelease(
+      run((sql) => sql`CREATE DATABASE ${sql(database)}`),
+      () => run((sql) => sql`DROP DATABASE IF EXISTS ${sql(database)}`),
+    );
+    const inDatabase = new URL(url);
+    inDatabase.pathname = `/${database}`;
+    return Layer.orDie(
+      MysqlClient.layer({
+        url: Redacted.make(inDatabase.toString()),
+        maxConnections: 10,
+      }),
+    );
+  }),
+});
+
 export const backends: ReadonlyArray<Backend> = [
   sqlite,
   pglite,
   ...(postgresUrl === undefined ? [] : [postgres(postgresUrl)]),
+  ...(mysqlUrl === undefined ? [] : [mysql(mysqlUrl)]),
 ];
 
 /**
- * Says in the test report that the PostgreSQL tests did not run, and fails
- * in CI, where they always should: a run that silently left them out would
- * look as green as one that passed them.
+ * Says in the test report that the tests on a server did not run, because
+ * `variable` does not name one, and fails in CI, where they always should: a
+ * run that silently left them out would look as green as one that passed
+ * them.
  */
-export const reportMissingPostgres = (): void => {
-  if (postgresUrl !== undefined) return;
-  const name = "PostgreSQL: set TEST_POSTGRES_URL to run these";
+export const reportMissingServer = (name: string, variable: string): void => {
+  if (process.env[variable] !== undefined) return;
+  const label = `${name}: set ${variable} to run these`;
   if (process.env.CI) {
-    test(name, () => {
-      throw new Error("TEST_POSTGRES_URL is not set in CI");
+    test(label, () => {
+      throw new Error(`${variable} is not set in CI`);
     });
   } else {
-    test.skip(name, () => {});
+    test.skip(label, () => {});
   }
+};
+
+/** {@link reportMissingServer} for each SQL server the tests run on. */
+export const reportMissingSqlServers = (): void => {
+  reportMissingServer("PostgreSQL", "TEST_POSTGRES_URL");
+  reportMissingServer("MySQL", "TEST_MYSQL_URL");
 };
 
 /**

@@ -1,6 +1,6 @@
 import { Clock, Duration, Effect, Schedule, Schema, type Scope } from "effect";
 import { SecureRandom } from "effect/crypto";
-import { SqlClient } from "effect/sql";
+import { SqlClient, type SqlError } from "effect/sql";
 import {
   type Claim,
   type ClaimResult,
@@ -9,6 +9,7 @@ import {
   IdempotencyStoreError,
   StoredResponse,
 } from "../IdempotencyStore.ts";
+import * as mysqlStore from "./mysqlStore.ts";
 
 /** The options of `IdempotencyStore.layerSql`. */
 export interface Options {
@@ -61,6 +62,49 @@ const fail = (cause: unknown) => new IdempotencyStoreError({ cause });
 
 const indexSuffix = "_expires_at_idx";
 
+/**
+ * The statements of the store in one dialect. Times are as the `expires_at`
+ * column holds them, and a response is its JSON.
+ */
+export interface Statements {
+  /** Creates the table and its index if they do not exist. */
+  readonly create: Effect.Effect<unknown, SqlError.SqlError>;
+  /**
+   * Writes the claim where the key is free and leaves the row as it was
+   * where not, atomically, and returns the row as it is then: its `token`,
+   * `fingerprint` and `response`.
+   */
+  readonly claim: (claim: {
+    readonly scope: string;
+    readonly key: string;
+    readonly fingerprint: string;
+    readonly token: string;
+    readonly expiresAt: bigint;
+    readonly now: bigint;
+  }) => Effect.Effect<unknown, SqlError.SqlError>;
+  /**
+   * Stores the response where the claim still owns the row, and the row's
+   * response, if it has one, has not expired. Says whether it did.
+   */
+  readonly complete: (
+    claim: Claim,
+    response: string,
+    expiresAt: bigint,
+    now: bigint,
+  ) => Effect.Effect<boolean, SqlError.SqlError>;
+  /** Deletes the row where the claim owns it and it has no response. */
+  readonly release: (claim: Claim) => Effect.Effect<unknown, SqlError.SqlError>;
+  /**
+   * Deletes at most `limit` of the rows whose response expired by `now`, or
+   * whose claim expired by `abandonedBefore`, and returns how many.
+   */
+  readonly sweepBatch: (
+    now: bigint,
+    abandonedBefore: bigint,
+    limit: number,
+  ) => Effect.Effect<number, SqlError.SqlError>;
+}
+
 /** The longest name PostgreSQL keeps whole. It cuts off the rest. */
 const maxIdentifierBytes = 63;
 
@@ -94,6 +138,103 @@ export const refuseTable = (name: string): string | undefined => {
 };
 
 /**
+ * The statements of PostgreSQL and SQLite, written once for both: an upsert
+ * with `RETURNING` and a row value on the left of `IN`.
+ */
+const standardStatements = (
+  sql: SqlClient.SqlClient,
+  name: string,
+): Statements => {
+  const table = sql(name);
+  const owned = (claim: Claim) =>
+    sql`scope = ${claim.scope} AND idempotency_key = ${claim.key} AND token = ${claim.token}`;
+  return {
+    create: sql`
+      CREATE TABLE IF NOT EXISTS ${table} (
+        scope TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        response TEXT,
+        PRIMARY KEY (scope, idempotency_key)
+      )
+    `.pipe(
+      Effect.andThen(sql`
+        CREATE INDEX IF NOT EXISTS ${sql(`${name}${indexSuffix}`)}
+        ON ${table} (expires_at)
+      `),
+    ),
+
+    /**
+     * One statement, so that it is atomic without a transaction. It writes
+     * the new claim where the key is free, which is where there is no row or
+     * the row has expired, and otherwise writes the row back as it was.
+     * Either way it returns the row, and the row carries this claim's token
+     * only if this claim took the key.
+     *
+     * An insert that changed nothing where the key is held, followed by a
+     * read of the row, would spare that write. But the row can be released
+     * between the two, so it would have to try again, with no bound on how
+     * often.
+     */
+    claim: ({ expiresAt, fingerprint, key, now, scope, token }) => {
+      const free = sql`${table}.expires_at <= ${now}`;
+      return sql`
+        INSERT INTO ${table}
+          (scope, idempotency_key, fingerprint, token, expires_at, response)
+        VALUES (
+          ${scope}, ${key}, ${fingerprint}, ${token}, ${expiresAt}, NULL
+        )
+        ON CONFLICT (scope, idempotency_key) DO UPDATE SET
+          fingerprint = CASE WHEN ${free}
+            THEN excluded.fingerprint ELSE ${table}.fingerprint END,
+          token = CASE WHEN ${free}
+            THEN excluded.token ELSE ${table}.token END,
+          expires_at = CASE WHEN ${free}
+            THEN excluded.expires_at ELSE ${table}.expires_at END,
+          response = CASE WHEN ${free}
+            THEN NULL ELSE ${table}.response END
+        RETURNING token, fingerprint, response
+      `;
+    },
+
+    complete: (claim, response, expiresAt, now) =>
+      sql`
+        UPDATE ${table}
+        SET response = ${response}, expires_at = ${expiresAt}
+        WHERE ${owned(claim)}
+          AND (response IS NULL OR expires_at > ${now})
+        RETURNING 1 AS stored
+      `.pipe(Effect.map((rows) => rows.length > 0)),
+
+    release: (claim) =>
+      sql`DELETE FROM ${table} WHERE ${owned(claim)} AND response IS NULL`,
+
+    /**
+     * The condition is repeated outside the subquery. A key can be claimed
+     * again between the subquery choosing its row and the delete reaching
+     * it, and Postgres then checks the outer condition against the new row.
+     */
+    sweepBatch: (now, abandonedBefore, limit) => {
+      const stale = sql`(
+        (response IS NOT NULL AND expires_at <= ${now})
+        OR expires_at <= ${abandonedBefore}
+      )`;
+      return sql`
+        DELETE FROM ${table}
+        WHERE (scope, idempotency_key) IN (
+          SELECT scope, idempotency_key FROM ${table}
+          WHERE ${stale}
+          LIMIT ${sql.literal(String(limit))}
+        ) AND ${stale}
+        RETURNING 1 AS deleted
+      `.pipe(Effect.map((rows) => rows.length));
+    },
+  };
+};
+
+/**
  * The store, and the sweep the layer runs on a schedule, which the tests run
  * by hand. The sweep returns how many rows it deleted.
  *
@@ -124,17 +265,16 @@ export const makeWithSweep = Effect.fnUntraced(function* (
       ),
     );
   }
-  const table = sql(name);
 
-  // The statements below are written once for both: an upsert with
-  // `RETURNING` and a row value on the left of `IN`.
-  yield* sql.onDialectOrElse({
-    pg: () => Effect.void,
-    sqlite: () => Effect.void,
+  const statements = yield* sql.onDialectOrElse({
+    pg: () => Effect.succeed(standardStatements(sql, name)),
+    sqlite: () => Effect.succeed(standardStatements(sql, name)),
+    mysql: () =>
+      Effect.succeed(mysqlStore.statements(sql, name, `${name}${indexSuffix}`)),
     orElse: () =>
       Effect.die(
         new Error(
-          "effect-idempotency: IdempotencyStore.layerSql supports PostgreSQL and SQLite",
+          "effect-idempotency: IdempotencyStore.layerSql supports PostgreSQL, MySQL and SQLite",
         ),
       ),
   });
@@ -142,23 +282,7 @@ export const makeWithSweep = Effect.fnUntraced(function* (
   // Tried again when it fails: of two servers that start at once on a
   // database without the table, PostgreSQL lets one create it and fails the
   // other, `IF NOT EXISTS` or not. By then the table is there.
-  yield* Effect.andThen(
-    sql`
-      CREATE TABLE IF NOT EXISTS ${table} (
-        scope TEXT NOT NULL,
-        idempotency_key TEXT NOT NULL,
-        fingerprint TEXT NOT NULL,
-        token TEXT NOT NULL,
-        expires_at BIGINT NOT NULL,
-        response TEXT,
-        PRIMARY KEY (scope, idempotency_key)
-      )
-    `,
-    sql`
-      CREATE INDEX IF NOT EXISTS ${sql(`${name}${indexSuffix}`)}
-      ON ${table} (expires_at)
-    `,
-  ).pipe(Effect.retry({ times: 3 }), Effect.orDie);
+  yield* statements.create.pipe(Effect.retry({ times: 3 }), Effect.orDie);
 
   // Built here and not at the top of the module: `IdempotencyStore.ts`
   // imports this file, so its schemas do not exist yet when this one loads.
@@ -178,39 +302,23 @@ export const makeWithSweep = Effect.fnUntraced(function* (
    * The lock is counted from when the request asked, so the time the
    * statement waits for a connection is taken from `lockExpiry`.
    *
-   * One statement, so that it is atomic without a transaction. It writes the
-   * new claim where the key is free, which is where there is no row or the
-   * row has expired, and otherwise writes the row back as it was. Either way
-   * it returns the row, and the row carries this claim's token only if this
-   * claim took the key.
-   *
-   * An insert that changed nothing where the key is held, followed by a read
-   * of the row, would spare that write. But the row can be released between
-   * the two, so it would have to try again, with no bound on how often.
+   * The row comes back with this claim's token only if this claim took the
+   * key.
    */
   const claim: IdempotencyStore["Service"]["claim"] = Effect.fnUntraced(
     function* ({ fingerprint, key, lockExpiry, scope }) {
       const now = yield* Clock.currentTimeMillis;
       const token = yield* random.uuidV4();
-      const free = sql`${table}.expires_at <= ${time(now)}`;
-      const rows = yield* sql`
-        INSERT INTO ${table}
-          (scope, idempotency_key, fingerprint, token, expires_at, response)
-        VALUES (
-          ${scope}, ${key}, ${fingerprint}, ${token},
-          ${time(now + Duration.toMillis(lockExpiry))}, NULL
-        )
-        ON CONFLICT (scope, idempotency_key) DO UPDATE SET
-          fingerprint = CASE WHEN ${free}
-            THEN excluded.fingerprint ELSE ${table}.fingerprint END,
-          token = CASE WHEN ${free}
-            THEN excluded.token ELSE ${table}.token END,
-          expires_at = CASE WHEN ${free}
-            THEN excluded.expires_at ELSE ${table}.expires_at END,
-          response = CASE WHEN ${free}
-            THEN NULL ELSE ${table}.response END
-        RETURNING token, fingerprint, response
-      `.pipe(Effect.flatMap(decodeRows));
+      const rows = yield* statements
+        .claim({
+          scope,
+          key,
+          fingerprint,
+          token,
+          expiresAt: time(now + Duration.toMillis(lockExpiry)),
+          now: time(now),
+        })
+        .pipe(Effect.flatMap(decodeRows));
       const row = rows[0];
       if (row === undefined) {
         return yield* Effect.fail(new Error("The claim returned no row"));
@@ -230,9 +338,6 @@ export const makeWithSweep = Effect.fnUntraced(function* (
     Effect.mapError(fail),
   );
 
-  const owned = (claim: Claim) =>
-    sql`scope = ${claim.scope} AND idempotency_key = ${claim.key} AND token = ${claim.token}`;
-
   /**
    * `complete`, which also says whether it stored the response: `false` when
    * the claim is void. Run in a transaction, the row stays locked until it
@@ -248,15 +353,12 @@ export const makeWithSweep = Effect.fnUntraced(function* (
   ) {
     const now = yield* Clock.currentTimeMillis;
     const json = yield* encodeResponse(response);
-    const rows = yield* sql`
-      UPDATE ${table}
-      SET response = ${json},
-          expires_at = ${time(now + Duration.toMillis(retention))}
-      WHERE ${owned(claim)}
-        AND (response IS NULL OR expires_at > ${time(now)})
-      RETURNING 1 AS stored
-    `;
-    return rows.length > 0;
+    return yield* statements.complete(
+      claim,
+      json,
+      time(now + Duration.toMillis(retention)),
+      time(now),
+    );
   }, Effect.mapError(fail));
   const complete: IdempotencyStore["Service"]["complete"] = (
     claim,
@@ -265,40 +367,23 @@ export const makeWithSweep = Effect.fnUntraced(function* (
   ) => Effect.asVoid(completeOwned(claim, response, retention));
 
   const release: IdempotencyStore["Service"]["release"] = (claim) =>
-    sql`DELETE FROM ${table} WHERE ${owned(claim)} AND response IS NULL`.pipe(
-      Effect.asVoid,
-      Effect.mapError(fail),
-    );
+    statements.release(claim).pipe(Effect.asVoid, Effect.mapError(fail));
 
   /**
    * Deletes the responses past their retention and the claims abandoned long
    * ago, a batch at a time so that no statement holds many rows locked.
-   *
-   * The condition is repeated outside the subquery. A key can be claimed
-   * again between the subquery choosing its row and the delete reaching it,
-   * and Postgres then checks the outer condition against the new row.
    */
-  const sweepBatch = (now: number) => {
-    const stale = sql`(
-      (response IS NOT NULL AND expires_at <= ${time(now)})
-      OR expires_at <= ${time(now - Duration.toMillis(abandonedAfter))}
-    )`;
-    return sql`
-      DELETE FROM ${table}
-      WHERE (scope, idempotency_key) IN (
-        SELECT scope, idempotency_key FROM ${table}
-        WHERE ${stale}
-        LIMIT ${sql.literal(String(sweepBatchSize))}
-      ) AND ${stale}
-      RETURNING 1 AS deleted
-    `.pipe(Effect.map((rows) => rows.length));
-  };
   const sweep = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
+    const abandonedBefore = time(now - Duration.toMillis(abandonedAfter));
     let total = 0;
     let deleted = sweepBatchSize;
     while (deleted === sweepBatchSize) {
-      deleted = yield* sweepBatch(now);
+      deleted = yield* statements.sweepBatch(
+        time(now),
+        abandonedBefore,
+        sweepBatchSize,
+      );
       total += deleted;
     }
     return total;

@@ -68,6 +68,7 @@
     "@changesets/changelog-github": "^1.0.1",
     "@changesets/cli": "^3.0.3",
     "@effect/platform-bun": "^4.1.5",
+    "@effect/sql-mysql2": "^4.1.5",
     "@effect/sql-pg": "^4.1.5",
     "@effect/sql-pglite": "^4.1.5",
     "@effect/sql-sqlite-bun": "^4.1.5",

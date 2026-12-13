@@ -5,8 +5,8 @@
  * of the key when it succeeds, fails, cannot be stored, loses its key, or
  * meets other requests with the same key.
  *
- * Only PostgreSQL runs two statements at once. On the other two a request
- * that arrives while a transaction is open waits for it to end.
+ * PostgreSQL and MySQL run two statements at once. On SQLite a request that
+ * arrives while a transaction is open waits for it to end.
  */
 import {
   Cause,
@@ -45,7 +45,7 @@ import {
 import {
   type Backend,
   backends,
-  reportMissingPostgres,
+  reportMissingSqlServers,
 } from "./support/sqlBackends.ts";
 
 class OrderIdempotency extends Idempotency.Service<OrderIdempotency>()(
@@ -77,6 +77,9 @@ const Outcome = Schema.Literals([
   "breakStore",
   // Breaks a deferred constraint, so that the commit fails.
   "failCommit",
+  // Ends the transaction behind Effect's back, as MySQL does when a statement
+  // loses a deadlock, and goes on to write after it.
+  "endTransaction",
   // Recovers from a statement that fails, which it runs in a savepoint.
   "recover",
 ]);
@@ -178,6 +181,10 @@ const OrdersLive = HttpApiBuilder.group(
               .withTransaction(sql`INSERT INTO products (id) VALUES ('p')`)
               .pipe(Effect.catchTag("SqlError", () => Effect.void));
             break;
+          case "endTransaction":
+            yield* sql`ROLLBACK`;
+            yield* sql`INSERT INTO orders (id) VALUES ('after')`;
+            break;
           case "failCommit":
             yield* sql`INSERT INTO lines (product_id) VALUES ('no such product')`;
             break;
@@ -201,12 +208,20 @@ const tables = Layer.effectDiscard(
       orElse: () => Effect.void,
     });
     yield* sql`CREATE TABLE orders (id TEXT NOT NULL)`;
-    yield* sql`CREATE TABLE products (id TEXT PRIMARY KEY)`;
-    yield* sql`
-      CREATE TABLE lines (
-        product_id TEXT REFERENCES products (id) DEFERRABLE INITIALLY DEFERRED
-      )
-    `;
+    yield* sql.onDialectOrElse({
+      // MySQL has no deferred constraint, so no commit there fails.
+      mysql: () => sql`CREATE TABLE products (id VARCHAR(255) PRIMARY KEY)`,
+      orElse: () =>
+        Effect.andThen(
+          sql`CREATE TABLE products (id TEXT PRIMARY KEY)`,
+          sql`
+            CREATE TABLE lines (
+              product_id TEXT REFERENCES products (id)
+                DEFERRABLE INITIALLY DEFERRED
+            )
+          `,
+        ),
+    });
   }).pipe(Effect.orDie),
 );
 
@@ -356,27 +371,31 @@ const holdRuns = Effect.flatMap(Gate, (gate) =>
 const arrived = Effect.flatMap(Gate, (gate) => gate.arrived);
 const openGate = Effect.flatMap(Gate, (gate) => gate.open);
 
-reportMissingPostgres();
+reportMissingSqlServers();
 
 for (const backend of backends) {
-  const test = <A, E>(
-    label: string,
-    self: () => Effect.Effect<A, E, Environment | TestServices | Scope.Scope>,
-    options?: Partial<Idempotency.TransactionalOptions<never>>,
-  ): void => {
-    it.effect(
-      label,
-      () =>
-        Effect.provide(
-          Effect.suspend(self),
-          environment(backend, options),
-        ).pipe(
-          // The metrics of this test alone.
-          Effect.provideService(Metric.MetricRegistry, new Map()),
-        ),
-      backend.timeout,
-    );
-  };
+  const register =
+    (tester: typeof it.effect | typeof it.effect.skip) =>
+    <A, E>(
+      label: string,
+      self: () => Effect.Effect<A, E, Environment | TestServices | Scope.Scope>,
+      options?: Partial<Idempotency.TransactionalOptions<never>>,
+    ): void => {
+      tester(
+        label,
+        () =>
+          Effect.provide(
+            Effect.suspend(self),
+            environment(backend, options),
+          ).pipe(
+            // The metrics of this test alone.
+            Effect.provideService(Metric.MetricRegistry, new Map()),
+          ),
+        backend.timeout,
+      );
+    };
+  const test = register(it.effect);
+  const skip = register(it.effect.skip);
 
   describe(`layerTransactional on ${backend.name}`, () => {
     test("commits the handler's writes with its response, and replays it", () =>
@@ -572,28 +591,53 @@ for (const backend of backends) {
         expect(yield* responses).toEqual({ rolled_back: 1 });
       }));
 
-    test("rolls back when the response cannot be stored, and releases the key", () =>
-      Effect.gen(function* () {
-        yield* dies("breakStore");
-        expect(yield* orders).toEqual([]);
-        expect(yield* keys).toEqual([]);
-        expect(yield* responses).toEqual({ rolled_back: 1 });
-        expect(yield* completions).toEqual({ failure: 1 });
+    // MySQL commits a transaction before it alters a table.
+    (backend.name === "MySQL" ? skip : test)(
+      "rolls back when the response cannot be stored, and releases the key",
+      () =>
+        Effect.gen(function* () {
+          yield* dies("breakStore");
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
+          expect(yield* responses).toEqual({ rolled_back: 1 });
+          expect(yield* completions).toEqual({ failure: 1 });
 
-        expect((yield* create("succeed", { key: "k2" })).status).toBe(200);
-        expect(yield* orders).toEqual(["order-1"]);
-      }));
+          expect((yield* create("succeed", { key: "k2" })).status).toBe(200);
+          expect(yield* orders).toEqual(["order-1"]);
+        }),
+    );
 
-    test("releases the key when the commit fails, with nothing of the run kept", () =>
-      Effect.gen(function* () {
-        yield* dies("failCommit");
-        expect(yield* orders).toEqual([]);
-        expect(yield* keys).toEqual([]);
+    // MySQL has no deferred constraint to fail a commit with.
+    (backend.name === "MySQL" ? skip : test)(
+      "releases the key when the commit fails, with nothing of the run kept",
+      () =>
+        Effect.gen(function* () {
+          yield* dies("failCommit");
+          expect(yield* orders).toEqual([]);
+          expect(yield* keys).toEqual([]);
 
-        yield* dies("failCommit");
-        expect(yield* runs).toBe(2);
-        expect(yield* responses).toEqual({ rolled_back: 2 });
-      }));
+          yield* dies("failCommit");
+          expect(yield* runs).toBe(2);
+          expect(yield* responses).toEqual({ rolled_back: 2 });
+        }),
+    );
+
+    (backend.name === "MySQL" ? test : skip)(
+      "stores nothing once MySQL has ended the transaction, and releases the key",
+      () =>
+        Effect.gen(function* () {
+          expect(yield* dies("endTransaction")).toContain(
+            "On MySQL, a deadlock ends the transaction",
+          );
+          // What ran after the transaction ended committed on its own: the
+          // handler's to answer for. The response was not stored with it.
+          expect(yield* orders).toEqual(["after"]);
+          expect(yield* keys).toEqual([]);
+
+          yield* dies("endTransaction");
+          expect(yield* runs).toBe(2);
+        }),
+    );
 
     test("commits a handler that recovers from a failed statement in a savepoint", () =>
       Effect.gen(function* () {

@@ -5,9 +5,10 @@ server middleware that makes a retried request return the first response, and
 a client that sends the same key on every retry.
 
 > **Status: in development.** Version 0.1.0 has the server middleware, a store
-> in memory and a store in PostgreSQL or SQLite. The client,
-> `IdempotencyClient`, is merged and will be in the next release. The Redis
-> store is not written yet.
+> in memory and a store in PostgreSQL or SQLite. The client
+> (`IdempotencyClient`), the Redis store, MySQL in the SQL store and the
+> transactional mode are in this repository, but in no published version: on
+> 0.1.0, send the key by hand.
 
 **[Read the documentation](https://effect-idempotency.vercel.app)**
 
@@ -132,8 +133,8 @@ has the details.
 - [Behaviour](https://effect-idempotency.vercel.app/behaviour/requests): how
   each request is answered, what is stored, and what happens when a client or
   a process goes away.
-- [Stores](https://effect-idempotency.vercel.app/stores): memory, PostgreSQL
-  or SQLite, or a store of your own.
+- [Stores](https://effect-idempotency.vercel.app/stores): memory,
+  PostgreSQL, MySQL or SQLite, Redis, or a store of your own.
 - [Transactional mode](https://effect-idempotency.vercel.app/stores/transactions):
   commit a handler's database writes and its stored response together.
 - [Metrics and tracing](https://effect-idempotency.vercel.app/behaviour/observability):

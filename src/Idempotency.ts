@@ -906,8 +906,8 @@ export interface TransactionalOptions<Requires>
  * write or a lost key cannot leave the writes done and the key unanswered,
  * nor the response stored and the writes undone.
  *
- * The keys are kept as `IdempotencyStore.layerSql` keeps them, in PostgreSQL
- * or SQLite, in the table named by `table`. The middleware takes no
+ * The keys are kept as `IdempotencyStore.layerSql` keeps them, in PostgreSQL,
+ * MySQL or SQLite, in the table named by `table`. The middleware takes no
  * `IdempotencyStore`: it reads and writes the table through the `SqlClient`
  * it is provided with. Provide it with the very `SqlClient` the handlers
  * use, as one layer: a transaction belongs to one client, and a write made
@@ -942,7 +942,9 @@ export interface TransactionalOptions<Requires>
  * sending an email, is not undone by a rollback, and runs again on a retry.
  * On PostgreSQL a statement that fails aborts the transaction, even when the
  * handler recovers from it: run such a statement in a nested
- * `sql.withTransaction`. A finalizer of the handler's scope runs after the
+ * `sql.withTransaction`. On MySQL a deadlock, or a statement that defines a
+ * table, ends the transaction, and what follows commits on its own: the
+ * response is then not stored, and the request dies. A finalizer of the handler's scope runs after the
  * transaction has ended, and cannot use it: use `sql.afterCommit` for SQL
  * that follows the commit.
  *

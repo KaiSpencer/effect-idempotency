@@ -8,8 +8,10 @@ import { IdempotencyStore } from "effect-idempotency";
 | ------------------------------------------------- | --------- | --------------------------------------------------- |
 | [`IdempotencyStore`](#idempotencystore)           | Service   | The store service.                                  |
 | [`layerMemory`](#layermemory)                     | Layer     | A store in the process's memory.                    |
-| [`layerSql`](#layersql)                           | Function  | A store in PostgreSQL or SQLite.                    |
+| [`layerSql`](#layersql)                           | Function  | A store in PostgreSQL, MySQL or SQLite.             |
 | [`SqlOptions`](#layersql)                         | Type      | The options of `layerSql`.                          |
+| [`layerRedis`](#layerredis)                       | Function  | A store in Redis.                                   |
+| [`RedisOptions`](#layerredis)                     | Type      | The options of `layerRedis`.                        |
 | [`StoredResponse`](#storedresponse)               | Schema    | A response as the store keeps it.                   |
 | [`Fingerprint`](#fingerprint)                     | Schema    | What makes two requests the same request.           |
 | [`Claim`](#claim)                                 | Interface | The right to finish one key.                        |
@@ -58,8 +60,8 @@ development, and a server that runs as one process. See
 ## layerSql
 
 A store in a SQL database, through the `SqlClient` the application already
-provides. It supports PostgreSQL and SQLite 3.35 or later, and the layer fails
-to build on another database.
+provides. It supports PostgreSQL, MySQL 8.0 or later, and SQLite 3.35 or
+later, and the layer fails to build on another database.
 
 ```ts twoslash
 import { IdempotencyStore } from "effect-idempotency";
@@ -78,6 +80,30 @@ const StoreLive = IdempotencyStore.layerSql({ table: "payment_keys" });
 
 See [SQL store](/stores/sql) for the table, the clean-up of old rows, and what
 it needs from the servers' clocks.
+
+## layerRedis
+
+A store in Redis, through the `Redis` service of `effect/persistence` the
+application already provides, such as `BunRedis.layer` of
+`@effect/platform-bun` or `NodeRedis.layer` of `@effect/platform-node`.
+
+```ts twoslash
+import { IdempotencyStore } from "effect-idempotency";
+
+const StoreLive = IdempotencyStore.layerRedis({ prefix: "payments" });
+//    ^?
+```
+
+**Options** (`RedisOptions`)
+
+| Option   | Type     | Default                | Description                                                          |
+| -------- | -------- | ---------------------- | -------------------------------------------------------------------- |
+| `prefix` | `string` | `"effect-idempotency"` | What the name of every key the store writes starts with, before `:`. |
+
+**Returns** `Layer.Layer<IdempotencyStore, never, Redis.Redis>`.
+
+See [Redis store](/stores/redis) for the keys, their TTL, and what it needs
+from Redis.
 
 ## StoredResponse
 

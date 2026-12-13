@@ -41,7 +41,7 @@ documentation site as well, so `verify` installs the site's packages first.
 
 ## Tests
 
-`bun test` runs everything. The tests come in five kinds:
+`bun test` runs everything. The tests come in six kinds:
 
 - **Unit** (`test/*.test.ts`, `test/internal`): the pure parts, one module
   per file.
@@ -54,34 +54,65 @@ documentation site as well, so `verify` installs the site's packages first.
 - **SQL store** (`test/IdempotencyStoreSql.test.ts`): the contract, and then
   what only a store in a database can get wrong, each on every database of
   `test/support/sqlBackends.ts`.
+- **Redis store** (`test/IdempotencyStoreRedis.test.ts`): the contract, and
+  then what only a store in Redis can get wrong, on the Redis of
+  `test/support/redisBackend.ts`.
 - **Pipeline** (`test/Idempotency.test.ts`): the middleware through the whole
   `HttpApi` pipeline with a typed client and no socket, under the test clock.
 - **End to end** (`test/e2e`): what a client sees over a real connection.
   `scenarios.ts` only speaks HTTP, through Effect's `HttpClient`. Each way of
   serving the fixture API has a test file that passes it a layer, which starts
   a server and provides a client pointed at it, so a new setup is one small
-  file. `bunServeSql.test.ts` also runs two servers on one database.
+  file. `sharedStoreScenarios.ts` runs two servers on one store, for the
+  SQL store on every database (`bunServeSql.test.ts`) and for the Redis
+  store (`bunServeRedis.test.ts`).
 
 ### Databases
 
-The SQL store is tested on three databases. Two run inside `bun test` and
-need nothing: SQLite, and PGlite, which is PostgreSQL compiled to WebAssembly.
-The third is a PostgreSQL server, the only one of the three with more than one
-connection, so the only one where two statements run at the same time. Its
-tests run when `TEST_POSTGRES_URL` names a server, and are reported as skipped
-otherwise:
+The SQL store is tested on four databases. Two run inside `bun test` and need
+nothing: SQLite, and PGlite, which is PostgreSQL compiled to WebAssembly. The
+other two are servers, PostgreSQL and MySQL, the only ones with more than one
+connection, so the only ones where two statements run at the same time. The
+Redis store is tested on a Redis server. The tests on a server run when its
+variable names one, and are reported as skipped otherwise:
+
+| Server     | Variable            | Tests                                     |
+| ---------- | ------------------- | ----------------------------------------- |
+| PostgreSQL | `TEST_POSTGRES_URL` | the SQL store, and the end-to-end tests   |
+| MySQL      | `TEST_MYSQL_URL`    | the SQL store, and the end-to-end tests   |
+| Redis      | `TEST_REDIS_URL`    | the Redis store, and the end-to-end tests |
 
 ```bash
 docker run --rm -d --name effect-idempotency-postgres \
   -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:54329:5432 postgres:17-alpine
-TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:54329/postgres bun test
-docker stop effect-idempotency-postgres
+docker run --rm -d --name effect-idempotency-mysql \
+  -e MYSQL_ROOT_PASSWORD=mysql -p 127.0.0.1:33069:3306 mysql:8.4
+docker run --rm -d --name effect-idempotency-redis \
+  -p 127.0.0.1:63799:6379 redis:7.4-alpine
+
+TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:54329/postgres \
+TEST_MYSQL_URL=mysql://root:mysql@127.0.0.1:33069/mysql \
+TEST_REDIS_URL=redis://127.0.0.1:63799 \
+bun test
+
+docker stop effect-idempotency-postgres effect-idempotency-mysql \
+  effect-idempotency-redis
 ```
 
-Each test works in a schema of its own, which it drops, so the database can
-be any one you do not mind schemas named `test_...` appearing in. CI runs a
-server for the `check` job, and there a missing `TEST_POSTGRES_URL` fails the
-run.
+MySQL takes some seconds to accept connections after it starts. Any server
+will do that you do not mind the tests writing to:
+
+- On PostgreSQL each test works in a schema of its own, which it drops, named
+  `test_...`.
+- On MySQL each test works in a database of its own, which it drops, named
+  `test_...`. The user needs the right to create databases, and to read the
+  Performance Schema, which some tests read to see that a statement waits for
+  a lock.
+- On Redis each test works under a key prefix of its own, `test:...`, and
+  deletes its keys.
+
+CI runs the three servers for the `check` job, and there a missing variable
+fails the run.
 
 A test under the test clock should not move it by more than a few weeks at
 once: a database client has timers of its own, and the test clock runs every

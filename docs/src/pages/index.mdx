@@ -10,9 +10,10 @@ every retry that is safe.
 
 :::warning[In development]
 Version 0.1.0 has the server middleware, a store in memory and a store in
-PostgreSQL or SQLite. The client, `IdempotencyClient`, is merged and will be
-in the next release. The Redis store is not written. See the
-[roadmap](/roadmap).
+PostgreSQL or SQLite. The client, `IdempotencyClient`, the Redis store, MySQL
+in the SQL store and the transactional mode are in the
+[repository](https://github.com/KaiSpencer/effect-idempotency) but in no
+published version. See the [roadmap](/roadmap).
 :::
 
 ## Why
@@ -86,7 +87,7 @@ The header and status codes follow the IETF draft
   />
   <Card
     title="Stores"
-    description="Keep the keys in memory, in PostgreSQL or SQLite, or in a store of your own."
+    description="Keep the keys in memory, in PostgreSQL, MySQL or SQLite, in Redis, or in a store of your own."
     to="/stores"
   />
   <Card
